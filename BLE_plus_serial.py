@@ -665,13 +665,13 @@ class AsyncScannerApp(tk.Tk):
                     output = stdout.decode() + stderr.decode()
                     logging.info(f"[BLE]: bluetoothctl connect output: {output[:500]}")  # Log first 500 chars
                     
-                    # bluetoothctl connect exits when connection is established
-                    if process.returncode == 0:
-                        logging.info(f"[BLE]: bluetoothctl connect succeeded (exit code 0)")
+                    # Check if "Connected: yes" appears in output (more reliable than exit code)
+                    if "Connected: yes" in output:
+                        logging.info(f"[BLE]: bluetoothctl connect succeeded (Connected: yes detected)")
                         # Give BlueZ a moment to stabilize the connection
                         await asyncio.sleep(1.0)
                         
-                        # Verify device is connected
+                        # Verify device is still connected
                         result = subprocess.run(
                             ["bluetoothctl", "info", target_mac],
                             capture_output=True,
@@ -686,9 +686,9 @@ class AsyncScannerApp(tk.Tk):
                             # Start notifications on already-connected device
                             await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
                         else:
-                            raise Exception(f"Device not confirmed connected: {result.stdout}")
+                            raise Exception(f"Device disconnected after bluetoothctl connect: {result.stdout}")
                     else:
-                        raise Exception(f"bluetoothctl connect failed with exit code {process.returncode}")
+                        raise Exception(f"bluetoothctl connect failed: {output[:200]}")
                         
                 except asyncio.TimeoutError:
                     process.kill()
