@@ -523,6 +523,19 @@ class AsyncScannerApp(tk.Tk):
             # Another delay to let BlueZ settle after the removal
             await asyncio.sleep(0.5)
             
+            # Check BlueZ device state before connecting
+            try:
+                import subprocess
+                result = subprocess.run(
+                    ["bluetoothctl", "info", target_mac],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0
+                )
+                logging.info(f"[BLE]: BlueZ device state before connect:\n{result.stdout}")
+            except Exception as e:
+                logging.debug(f"[BLE]: Failed to query BlueZ state: {e}")
+            
             self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
             await self.ble_client.connect(timeout=10.0)
             logging.info(f"[BLE]: Connected to '{target_mac}'")
