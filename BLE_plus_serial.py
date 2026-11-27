@@ -650,23 +650,7 @@ class AsyncScannerApp(tk.Tk):
                 import subprocess
                 logging.info(f"[BLE]: Attempting bluetoothctl connect to {target_mac}")
                 
-                # First, try to pair with the device (required for persistent connections with some devices)
-                try:
-                    pair_process = await asyncio.create_subprocess_exec(
-                        "bluetoothctl", "pair", target_mac,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE
-                    )
-                    pair_stdout, pair_stderr = await asyncio.wait_for(
-                        pair_process.communicate(),
-                        timeout=10.0
-                    )
-                    pair_output = pair_stdout.decode() + pair_stderr.decode()
-                    logging.debug(f"[BLE]: bluetoothctl pair output: {pair_output[:200]}")
-                except Exception as e:
-                    logging.debug(f"[BLE]: bluetoothctl pair failed (may already be paired): {e}")
-                
-                # Now connect
+                # Connect without pairing first (some devices don't support pairing)
                 process = await asyncio.create_subprocess_exec(
                     "bluetoothctl", "connect", target_mac,
                     stdout=asyncio.subprocess.PIPE,
@@ -684,25 +668,19 @@ class AsyncScannerApp(tk.Tk):
                     # Check if "Connected: yes" appears in output (more reliable than exit code)
                     if "Connected: yes" in output:
                         logging.info(f"[BLE]: bluetoothctl connect succeeded (Connected: yes detected)")
-                        # Give BlueZ a moment to stabilize the connection
-                        await asyncio.sleep(2.0)  # Increased delay for paired devices
                         
-                        # Verify device is still connected
-                        result = subprocess.run(
-                            ["bluetoothctl", "info", target_mac],
-                            capture_output=True,
-                            text=True,
-                            timeout=2.0
-                        )
+                        # IMMEDIATELY create Bleak client and start notifications
+                        # Don't wait - the connection may abort if idle
+                        logging.info("[BLE]: Creating Bleak client immediately to start notifications")
+                        self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
                         
-                        if "Connected: yes" in result.stdout:
-                            logging.info("[BLE]: Device confirmed connected after 2s, setting up notifications")
-                            # Create BleakClient ONLY for notifications, not connection
-                            self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
-                            # Start notifications on already-connected device
-                            await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
-                        else:
-                            raise Exception(f"Device disconnected after bluetoothctl connect: {result.stdout}")
+                        # Short wait for BlueZ to fully settle the connection
+                        await asyncio.sleep(0.5)
+                        
+                        # Try to start notifications immediately (this keeps connection alive)
+                        await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
+                        logging.info("[BLE]: Started notifications successfully")
+                        
                     else:
                         raise Exception(f"bluetoothctl connect failed: {output[:200]}")
                         
@@ -711,8 +689,9 @@ class AsyncScannerApp(tk.Tk):
                     raise Exception("bluetoothctl connect timed out")
                     
             except Exception as e:
-                logging.error(f"[BLE]: bluetoothctl connect failed: {e}")
-                # Don't fallback to Bleak - if bluetoothctl failed, let the error propagate
+                logging.error(f"[BLE]: Connection failed: {e}")
+                self.ble_client = None
+                # Let error propagate to be caught by outer exception handler
                 raise
             
             logging.info(f"[BLE]: Connected to '{target_mac}'")
