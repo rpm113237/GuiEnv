@@ -450,8 +450,12 @@ class AsyncScannerApp(tk.Tk):
                         current_time = time()
                         time_since_attempt = current_time - self.ble_last_connection_attempt
                         
-                        # Check if debounce has passed
-                        if time_since_attempt > 0.3:  # Shorter debounce for continuous scan
+                        # Increase debounce time to 2 seconds to prevent rapid retries on failed connections
+                        if time_since_attempt > 2.0:
+                            # Clear any stale MAC tracker after debounce expires
+                            if self.ble_connecting_to_mac:
+                                self.ble_connecting_to_mac = None
+                            
                             # Quick scan of recent devices (non-blocking)
                             devices = scanner.discovered_devices
                             target_mac = None
@@ -529,8 +533,8 @@ class AsyncScannerApp(tk.Tk):
             logging.error(f"[BLE]: Connection failed: {e}")
             self.ble_client = None
             self.mac_lbl.configure(text="00:00:00:00:00:00")
-            # Reset the MAC we were trying to connect to, allow retry after debounce
-            self.ble_connecting_to_mac = None
+            # Don't immediately clear the MAC - keep it set so supervisor doesn't retry too fast
+            # The supervisor will reset it after the debounce window expires
         finally:
             self.ble_connection_in_progress = False
     
