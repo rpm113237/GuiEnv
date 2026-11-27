@@ -486,6 +486,30 @@ class AsyncScannerApp(tk.Tk):
             self.ble_scanner = None
             logging.info("BLE supervisor loop ended")
     
+    async def _cancel_bluez_connection(self, target_mac: str):
+        """Explicitly cancel any pending BlueZ connection operations via DBus."""
+        try:
+            import subprocess
+            # Convert MAC to BlueZ device path format (replace : with _)
+            device_path = "dev_" + target_mac.replace(":", "_").upper()
+            
+            # Try to call the Connect method with a cancel by using the lower-level dbus API
+            # This attempts to cancel any in-flight connection operation
+            result = subprocess.run(
+                ["dbus-send", "--system", "--print-reply",
+                 f"/org/bluez/{device_path}",
+                 "org.freedesktop.DBus.Properties.Set",
+                 "string:org.bluez.Device1",
+                 "string:Attempting",
+                 "variant:boolean:false"],
+                capture_output=True,
+                text=True,
+                timeout=2.0
+            )
+            logging.debug(f"[BLE]: DBus cancel result: {result.stdout}{result.stderr}")
+        except Exception as e:
+            logging.debug(f"[BLE]: DBus cancel failed: {e}")
+    
     async def ble_connect_name_direct(self, target_mac: str):
         """Connects directly to a known MAC address (no discovery needed)."""
         if self.ble_connection_in_progress:
@@ -521,6 +545,11 @@ class AsyncScannerApp(tk.Tk):
                 logging.debug(f"[BLE]: bluetoothctl disconnect result: {result.stdout}{result.stderr}")
             except Exception as e:
                 logging.debug(f"[BLE]: bluetoothctl disconnect failed: {e}")
+            
+            await asyncio.sleep(0.3)
+            
+            # Try DBus-level cancellation of pending connections
+            await self._cancel_bluez_connection(target_mac)
             
             await asyncio.sleep(0.3)
             
