@@ -448,11 +448,8 @@ class AsyncScannerApp(tk.Tk):
             logging.info("[BLE]: Scanner started")
             
             # Track devices we've tried to connect to (to avoid retrying same one immediately)
-            # Try multiple known MACs - the device might advertise under different addresses
-            known_squeezer_macs = [
-                "10:20:BA:15:DB:E1",  # Primary MAC
-                "28:37:2F:99:C6:45",  # Alternative MAC seen in cache
-            ]
+            # Only try discovered devices with name "Squeezer" - don't use hardcoded fallback MACs
+            # (previous fallback MAC was connecting to wrong device)
             tried_macs = set()
             last_tried_clear = time()  # Track when we last cleared tried_macs
             
@@ -487,20 +484,16 @@ class AsyncScannerApp(tk.Tk):
                             devices = scanner.discovered_devices
                             target_mac = None
                             
-                            # First, try discovered devices named "Squeezer"
+                            # Only try discovered devices named "Squeezer"
                             for d in devices:
                                 if d.name == "Squeezer" and d.address != SCALE_MAC and d.address not in tried_macs:
                                     target_mac = d.address
                                     logging.info(f"[BLE]: Found discovered Squeezer device: {target_mac}")
                                     break
                             
-                            # If no discovered devices, try known MACs (they may not advertise constantly)
+                            # If no Squeezer device is currently discovered, wait for scanner to find it
                             if not target_mac:
-                                for mac in known_squeezer_macs:
-                                    if mac not in tried_macs:
-                                        target_mac = mac
-                                        logging.debug(f"[BLE]: Trying known MAC: {target_mac}")
-                                        break
+                                logging.debug("[BLE]: No Squeezer device found in scan results yet, waiting...")
                             
                             # Attempt connection if we found a device
                             if target_mac:
