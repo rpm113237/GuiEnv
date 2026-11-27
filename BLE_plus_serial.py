@@ -454,12 +454,14 @@ class AsyncScannerApp(tk.Tk):
                 "28:37:2F:99:C6:45",  # Alternative MAC seen in cache
             ]
             tried_macs = set()
+            last_tried_clear = time()  # Track when we last cleared tried_macs
             
             while self.is_running:
                 try:
                     # If we're already connected, skip connection logic and clear tried list
                     if self.ble_client and self.ble_client.is_connected:
                         tried_macs.clear()  # Reset for next connection attempt
+                        last_tried_clear = time()
                         await asyncio.sleep(1)
                         continue
                     
@@ -468,9 +470,16 @@ class AsyncScannerApp(tk.Tk):
                         # Get devices from continuous scan (much faster than repeated scans)
                         current_time = time()
                         time_since_attempt = current_time - self.ble_last_connection_attempt
+                        time_since_tried_clear = current_time - last_tried_clear
                         
                         # After adapter reset, use slightly longer debounce to let scanner restart
                         debounce_time = 5.0 if self.ble_adapter_reset_attempted else 3.0
+                        
+                        # Clear tried list after a longer period to allow retrying all MACs
+                        if time_since_tried_clear > 30.0:  # Clear after 30 seconds
+                            logging.debug("[BLE]: Clearing tried MACs to allow full retry cycle")
+                            tried_macs.clear()
+                            last_tried_clear = current_time
                         
                         # Check if debounce has passed
                         if time_since_attempt > debounce_time:
@@ -543,63 +552,91 @@ class AsyncScannerApp(tk.Tk):
         try:
             import subprocess
             
-            # First, try restarting bluetoothd service (most aggressive reset)
+            # Try restarting bluetoothd without sudo first (might have permissions)
             logging.info("[BLE]: Attempting to restart bluetoothd service...")
             try:
-                subprocess.run(
-                    ["sudo", "systemctl", "restart", "bluetooth"],
-                    capture_output=True,
-                    timeout=5.0
-                )
-                await asyncio.sleep(3.0)
-                logging.info("[BLE]: bluetoothd service restarted")
-            except Exception as e:
-                logging.debug(f"[BLE]: Service restart failed: {e}, trying power cycle instead")
-                
-                # Fallback: power cycle the adapter
+                # Try without sudo first
                 result = subprocess.run(
-                    ["bluetoothctl", "list"],
+                    ["systemctl", "restart", "bluetooth"],
                     capture_output=True,
                     text=True,
-                    timeout=2.0
+                    timeout=5.0,
+                    input="\n"  # In case it prompts, send newline
                 )
-                # Parse output to get adapter MAC
-                # Output format: "Controller 00:1A:7D:DA:71:13 my-device"
-                lines = result.stdout.strip().split('\n')
-                if lines and 'Controller' in lines[0]:
-                    parts = lines[0].split()
-                    if len(parts) >= 2:
-                        adapter_mac = parts[1]
-                        logging.info(f"[BLE]: Found adapter {adapter_mac}, attempting reset")
-                        
-                        # Power off the adapter
-                        subprocess.run(
-                            ["bluetoothctl", "power", "off"],
-                            capture_output=True,
-                            timeout=5.0
-                        )
-                        await asyncio.sleep(2.0)
-                        
-                        # Power on the adapter
-                        subprocess.run(
-                            ["bluetoothctl", "power", "on"],
-                            capture_output=True,
-                            timeout=5.0
-                        )
-                        logging.info("[BLE]: Bluetooth adapter reset complete")
-                        await asyncio.sleep(3.0)
-                        
-                        # Restart the scanner
-                        if self.ble_scanner:
-                            try:
-                                await self.ble_scanner.stop()
-                            except:
-                                pass
-                            await asyncio.sleep(0.5)
-                            try:
-                                await self.ble_scanner.start()
-                            except:
-                                pass
+                if result.returncode == 0:
+                    await asyncio.sleep(3.0)
+                    logging.info("[BLE]: bluetoothd service restarted successfully")
+                    return
+                else:
+                    logging.debug(f"[BLE]: Service restart without sudo failed: {result.stderr}")
+            except Exception as e:
+                logging.debug(f"[BLE]: Service restart without sudo failed: {e}")
+            
+            # Try with sudo, but with timeout to avoid hanging on password prompt
+            try:
+                logging.debug("[BLE]: Attempting service restart with sudo...")
+                result = subprocess.run(
+                    ["sudo", "-n", "systemctl", "restart", "bluetooth"],  # -n = non-interactive
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0
+                )
+                if result.returncode == 0:
+                    await asyncio.sleep(3.0)
+                    logging.info("[BLE]: bluetoothd service restarted with sudo")
+                    return
+                else:
+                    logging.debug(f"[BLE]: sudo restart failed: {result.stderr}")
+            except subprocess.TimeoutExpired:
+                logging.debug("[BLE]: sudo restart timed out (password prompt?)")
+            except Exception as e:
+                logging.debug(f"[BLE]: sudo restart failed: {e}")
+            
+            # Fallback: power cycle the adapter
+            logging.info("[BLE]: Falling back to adapter power cycle...")
+            result = subprocess.run(
+                ["bluetoothctl", "list"],
+                capture_output=True,
+                text=True,
+                timeout=2.0
+            )
+            # Parse output to get adapter MAC
+            # Output format: "Controller 00:1A:7D:DA:71:13 my-device"
+            lines = result.stdout.strip().split('\n')
+            if lines and 'Controller' in lines[0]:
+                parts = lines[0].split()
+                if len(parts) >= 2:
+                    adapter_mac = parts[1]
+                    logging.info(f"[BLE]: Found adapter {adapter_mac}, attempting power cycle")
+                    
+                    # Power off the adapter
+                    subprocess.run(
+                        ["bluetoothctl", "power", "off"],
+                        capture_output=True,
+                        timeout=5.0
+                    )
+                    await asyncio.sleep(2.0)
+                    
+                    # Power on the adapter
+                    subprocess.run(
+                        ["bluetoothctl", "power", "on"],
+                        capture_output=True,
+                        timeout=5.0
+                    )
+                    logging.info("[BLE]: Bluetooth adapter power cycle complete")
+                    await asyncio.sleep(3.0)
+                    
+                    # Restart the scanner
+                    if self.ble_scanner:
+                        try:
+                            await self.ble_scanner.stop()
+                        except:
+                            pass
+                        await asyncio.sleep(0.5)
+                        try:
+                            await self.ble_scanner.start()
+                        except:
+                            pass
                         
         except Exception as e:
             logging.error(f"[BLE]: Failed to reset Bluetooth adapter: {e}")
