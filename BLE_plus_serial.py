@@ -684,9 +684,25 @@ class AsyncScannerApp(tk.Tk):
             logging.info("[BLE]: Discovering GATT services...")
             try:
                 services = await self.ble_client.get_services()
-                logging.info(f"[BLE]: Found {len(services)} GATT services")
+                logging.info(f"[BLE]: Found {len(list(services))} GATT services")
+                
+                # Try to read a characteristic to demonstrate connection is in use
+                # This might keep the connection alive on devices with auto-disconnect
+                for service in services:
+                    for characteristic in service.characteristics:
+                        if "read" in characteristic.properties:
+                            try:
+                                logging.debug(f"[BLE]: Reading characteristic {characteristic.uuid}...")
+                                value = await self.ble_client.read_gatt_char(characteristic)
+                                logging.info(f"[BLE]: Successfully read characteristic {characteristic.uuid}")
+                                break  # Got one, that's enough
+                            except Exception as e:
+                                logging.debug(f"[BLE]: Could not read {characteristic.uuid}: {e}")
+                                continue
+                        if characteristic.properties.get("read"):
+                            break  # Exit outer loop too
             except Exception as e:
-                logging.debug(f"[BLE]: Service discovery failed (non-fatal): {e}")
+                logging.debug(f"[BLE]: Service discovery/read failed (non-fatal): {e}")
             
             # Immediately start notifications to keep connection alive
             await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
