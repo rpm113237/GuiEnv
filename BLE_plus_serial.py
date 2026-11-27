@@ -434,15 +434,32 @@ class AsyncScannerApp(tk.Tk):
         logging.info("Starting BLE supervisor loop with continuous scanning...")
         
         try:
+            # Reset Bluetooth adapter on startup to clear any stale state from previous sessions
+            logging.info("[BLE]: Performing startup Bluetooth adapter reset...")
+            await self._reset_bluetooth_adapter()
+            await asyncio.sleep(2.0)  # Wait for adapter to fully restart
+            
             # Start continuous scanner that runs for the lifetime of the app
+            # This runs in background and builds up discovered_devices list
             scanner = BleakScanner()
+            logging.info("[BLE]: Starting background scanner...")
             await scanner.start()
             self.ble_scanner = scanner
+            logging.info("[BLE]: Scanner started")
+            
+            # Track devices we've tried to connect to (to avoid retrying same one immediately)
+            # Try multiple known MACs - the device might advertise under different addresses
+            known_squeezer_macs = [
+                "10:20:BA:15:DB:E1",  # Primary MAC
+                "28:37:2F:99:C6:45",  # Alternative MAC seen in cache
+            ]
+            tried_macs = set()
             
             while self.is_running:
                 try:
-                    # If we're already connected, skip connection logic
+                    # If we're already connected, skip connection logic and clear tried list
                     if self.ble_client and self.ble_client.is_connected:
+                        tried_macs.clear()  # Reset for next connection attempt
                         await asyncio.sleep(1)
                         continue
                     
@@ -457,22 +474,28 @@ class AsyncScannerApp(tk.Tk):
                         
                         # Check if debounce has passed
                         if time_since_attempt > debounce_time:
-                            # Clear any stale MAC tracker after debounce expires
-                            if self.ble_connecting_to_mac:
-                                self.ble_connecting_to_mac = None
-                            
                             # Quick scan of recent devices (non-blocking)
                             devices = scanner.discovered_devices
                             target_mac = None
                             
+                            # First, try discovered devices named "Squeezer"
                             for d in devices:
-                                if d.name == "Squeezer" and d.address != SCALE_MAC:
+                                if d.name == "Squeezer" and d.address != SCALE_MAC and d.address not in tried_macs:
                                     target_mac = d.address
+                                    logging.info(f"[BLE]: Found discovered Squeezer device: {target_mac}")
                                     break
                             
-                            # Only attempt connection if it's a NEW MAC (not currently connecting to it)
-                            if target_mac and target_mac != self.ble_connecting_to_mac:
-                                # Update timestamp AFTER the attempt completes to properly enforce debounce
+                            # If no discovered devices, try known MACs (they may not advertise constantly)
+                            if not target_mac:
+                                for mac in known_squeezer_macs:
+                                    if mac not in tried_macs:
+                                        target_mac = mac
+                                        logging.debug(f"[BLE]: Trying known MAC: {target_mac}")
+                                        break
+                            
+                            # Attempt connection if we found a device
+                            if target_mac:
+                                tried_macs.add(target_mac)
                                 self.ble_connecting_to_mac = target_mac
                                 await self.ble_connect_name_direct(target_mac)
                                 # Update the timestamp here, after the connection attempt (success or failure)
@@ -519,58 +542,92 @@ class AsyncScannerApp(tk.Tk):
         """Reset the Bluetooth adapter to clear all stale state."""
         try:
             import subprocess
-            # Get the first available Bluetooth adapter
+            
+            # First, try restarting bluetoothd service (most aggressive reset)
+            logging.info("[BLE]: Attempting to restart bluetoothd service...")
+            try:
+                subprocess.run(
+                    ["sudo", "systemctl", "restart", "bluetooth"],
+                    capture_output=True,
+                    timeout=5.0
+                )
+                await asyncio.sleep(3.0)
+                logging.info("[BLE]: bluetoothd service restarted")
+            except Exception as e:
+                logging.debug(f"[BLE]: Service restart failed: {e}, trying power cycle instead")
+                
+                # Fallback: power cycle the adapter
+                result = subprocess.run(
+                    ["bluetoothctl", "list"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0
+                )
+                # Parse output to get adapter MAC
+                # Output format: "Controller 00:1A:7D:DA:71:13 my-device"
+                lines = result.stdout.strip().split('\n')
+                if lines and 'Controller' in lines[0]:
+                    parts = lines[0].split()
+                    if len(parts) >= 2:
+                        adapter_mac = parts[1]
+                        logging.info(f"[BLE]: Found adapter {adapter_mac}, attempting reset")
+                        
+                        # Power off the adapter
+                        subprocess.run(
+                            ["bluetoothctl", "power", "off"],
+                            capture_output=True,
+                            timeout=5.0
+                        )
+                        await asyncio.sleep(2.0)
+                        
+                        # Power on the adapter
+                        subprocess.run(
+                            ["bluetoothctl", "power", "on"],
+                            capture_output=True,
+                            timeout=5.0
+                        )
+                        logging.info("[BLE]: Bluetooth adapter reset complete")
+                        await asyncio.sleep(3.0)
+                        
+                        # Restart the scanner
+                        if self.ble_scanner:
+                            try:
+                                await self.ble_scanner.stop()
+                            except:
+                                pass
+                            await asyncio.sleep(0.5)
+                            try:
+                                await self.ble_scanner.start()
+                            except:
+                                pass
+                        
+        except Exception as e:
+            logging.error(f"[BLE]: Failed to reset Bluetooth adapter: {e}")
+    
+    async def _get_bluez_device_state(self, target_mac: str):
+        """Check if BlueZ device has a pending connection operation."""
+        try:
+            import subprocess
             result = subprocess.run(
-                ["bluetoothctl", "list"],
+                ["bluetoothctl", "info", target_mac],
                 capture_output=True,
                 text=True,
                 timeout=2.0
             )
-            # Parse output to get adapter (e.g., "hci0")
-            # Output format: "Controller 00:1A:7D:DA:71:13 my-device"
-            lines = result.stdout.strip().split('\n')
-            if lines and 'Controller' in lines[0]:
-                adapter = lines[0].split()[-1]  # Get the last part (adapter name or hci0)
-                # Actually, bluetoothctl list shows "Controller MAC hostname"
-                # Let's just get the MAC and use that
-                parts = lines[0].split()
-                if len(parts) >= 2:
-                    adapter_mac = parts[1]
-                    logging.info(f"[BLE]: Found adapter {adapter_mac}, attempting reset")
-                    
-                    # Power off the adapter
-                    subprocess.run(
-                        ["bluetoothctl", "power", "off"],
-                        capture_output=True,
-                        timeout=5.0
-                    )
-                    await asyncio.sleep(2.0)  # Longer wait for adapter to fully power down
-                    
-                    # Power on the adapter
-                    subprocess.run(
-                        ["bluetoothctl", "power", "on"],
-                        capture_output=True,
-                        timeout=5.0
-                    )
-                    logging.info("[BLE]: Bluetooth adapter reset complete")
-                    await asyncio.sleep(3.0)  # Wait longer for adapter to stabilize and devices to re-advertise
-                    
-                    # Restart the scanner to ensure it's freshly scanning after adapter reset
-                    if self.ble_scanner:
-                        logging.debug("[BLE]: Restarting scanner after adapter reset")
-                        try:
-                            await self.ble_scanner.stop()
-                        except:
-                            pass
-                        await asyncio.sleep(0.5)
-                        try:
-                            await self.ble_scanner.start()
-                            logging.debug("[BLE]: Scanner restarted successfully")
-                        except Exception as e:
-                            logging.error(f"[BLE]: Failed to restart scanner: {e}")
-                        
+            output = result.stdout
+            
+            # Check for key indicators
+            has_attempting = "Attempting: yes" in output
+            is_connected = "Connected: yes" in output
+            
+            return {
+                "attempting": has_attempting,
+                "connected": is_connected,
+                "output": output
+            }
         except Exception as e:
-            logging.error(f"[BLE]: Failed to reset Bluetooth adapter: {e}")
+            logging.debug(f"[BLE]: Failed to query BlueZ state: {e}")
+            return {"attempting": False, "connected": False, "output": ""}
     
     async def ble_connect_name_direct(self, target_mac: str):
         """Connects directly to a known MAC address (no discovery needed)."""
@@ -582,131 +639,58 @@ class AsyncScannerApp(tk.Tk):
         try:
             logging.info(f"[BLE]: Connecting directly to {target_mac}")
             
-            # Clean up any stale connection state before attempting new connection
+            # Check BlueZ device state
+            state = await self._get_bluez_device_state(target_mac)
+            if state["attempting"]:
+                logging.warning("[BLE]: BlueZ device has pending connection attempt, waiting before retry")
+                await asyncio.sleep(1.0)
+                # Try to cancel by disconnecting
+                try:
+                    import subprocess
+                    subprocess.run(
+                        ["bluetoothctl", "disconnect", target_mac],
+                        capture_output=True,
+                        timeout=2.0
+                    )
+                except:
+                    pass
+                await asyncio.sleep(0.5)
+            
+            # Minimal cleanup: only disconnect if we have an active connection
+            # Don't try to remove or manipulate BlueZ state
             if self.ble_client:
                 try:
                     if self.ble_client.is_connected:
+                        logging.debug("[BLE]: Disconnecting existing client")
                         await self.ble_client.disconnect()
                 except Exception as e:
                     logging.debug(f"[BLE]: Error disconnecting old client: {e}")
                 self.ble_client = None
             
-            # Give BlueZ time to clear any stale connection state
-            await asyncio.sleep(0.5)
-            
-            # Try to cancel any in-progress operations at the BlueZ level
-            try:
-                import subprocess
-                # Disconnect (even if not connected - this cancels in-progress operations)
-                result = subprocess.run(
-                    ["bluetoothctl", "disconnect", target_mac],
-                    capture_output=True,
-                    text=True,
-                    timeout=2.0
-                )
-                logging.debug(f"[BLE]: bluetoothctl disconnect result: {result.stdout}{result.stderr}")
-            except Exception as e:
-                logging.debug(f"[BLE]: bluetoothctl disconnect failed: {e}")
-            
+            # Short delay for BlueZ to clear the disconnect
             await asyncio.sleep(0.3)
             
-            # Try DBus-level cancellation of pending connections
-            await self._cancel_bluez_connection(target_mac)
+            # Create a fresh BleakClient and connect
+            logging.info(f"[BLE]: Creating BleakClient for {target_mac}")
+            self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
             
-            await asyncio.sleep(0.3)
-            
-            # Try to remove the device from BlueZ's cache
-            try:
-                import subprocess
-                result = subprocess.run(
-                    ["bluetoothctl", "remove", target_mac],
-                    capture_output=True,
-                    text=True,
-                    timeout=2.0
-                )
-                logging.debug(f"[BLE]: bluetoothctl remove result: {result.stdout}{result.stderr}")
-            except Exception as e:
-                logging.debug(f"[BLE]: bluetoothctl remove failed (expected if not paired): {e}")
-            
-            # Give BlueZ time to fully settle after removal
-            await asyncio.sleep(1.0)
-            
-            # Check BlueZ device state before connecting
-            try:
-                import subprocess
-                result = subprocess.run(
-                    ["bluetoothctl", "info", target_mac],
-                    capture_output=True,
-                    text=True,
-                    timeout=2.0
-                )
-                logging.info(f"[BLE]: BlueZ device state before connect:\n{result.stdout}")
-            except Exception as e:
-                logging.debug(f"[BLE]: Failed to query BlueZ state: {e}")
-            
-            # Try connecting using bluetoothctl instead of Bleak directly
-            # bluetoothctl connect is non-blocking in BlueZ and handles connection state better
-            try:
-                import subprocess
-                logging.info(f"[BLE]: Attempting bluetoothctl connect to {target_mac}")
-                
-                # Connect without pairing first (some devices don't support pairing)
-                process = await asyncio.create_subprocess_exec(
-                    "bluetoothctl", "connect", target_mac,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE
-                )
-                
-                try:
-                    stdout, stderr = await asyncio.wait_for(
-                        process.communicate(),
-                        timeout=20.0  # Shorter timeout for async subprocess
-                    )
-                    output = stdout.decode() + stderr.decode()
-                    logging.info(f"[BLE]: bluetoothctl connect output: {output[:500]}")  # Log first 500 chars
-                    
-                    # Check if "Connected: yes" appears in output (more reliable than exit code)
-                    if "Connected: yes" in output:
-                        logging.info(f"[BLE]: bluetoothctl connect succeeded (Connected: yes detected)")
-                        
-                        # IMMEDIATELY create Bleak client and start notifications
-                        # Don't wait - the connection may abort if idle
-                        logging.info("[BLE]: Creating Bleak client immediately to start notifications")
-                        self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
-                        
-                        # Short wait for BlueZ to fully settle the connection
-                        await asyncio.sleep(0.5)
-                        
-                        # Try to start notifications immediately (this keeps connection alive)
-                        await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
-                        logging.info("[BLE]: Started notifications successfully")
-                        
-                    else:
-                        raise Exception(f"bluetoothctl connect failed: {output[:200]}")
-                        
-                except asyncio.TimeoutError:
-                    process.kill()
-                    raise Exception("bluetoothctl connect timed out")
-                    
-            except Exception as e:
-                logging.error(f"[BLE]: Connection failed: {e}")
-                self.ble_client = None
-                # Let error propagate to be caught by outer exception handler
-                raise
-            
+            # Connect with longer timeout
+            logging.info(f"[BLE]: Calling BleakClient.connect()")
+            await self.ble_client.connect(timeout=15.0)
             logging.info(f"[BLE]: Connected to '{target_mac}'")
+            
+            # Immediately start notifications to keep connection alive
+            await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
+            self.log_to_ui(f"[BLE]: Connected and started notifications")
+            self.set_widgets_state(tk.NORMAL)  # Wake up all buttons
+            self.ble_stat_lbl.config(text="BLE:Connected.")
+            self.mac_lbl.configure(text=target_mac)
             
             # Reset failure counters on successful connection
             self.ble_consecutive_failures = 0
             self.ble_adapter_reset_attempted = False
-            
-            self.log_to_ui(f"[BLE]: Connected and started notifications")
-            self.set_widgets_state(tk.NORMAL)  # Wake up all buttons
-            self.ble_stat_lbl.config(text="BLE:Connected.")
-            logging.info(f"[BLE]: Widgets set to NORMAL after connecting")
-            self.mac_lbl.configure(text=target_mac)
-            # Clear the MAC tracker since we successfully connected
             self.ble_connecting_to_mac = None
+            
             # Send initial query commands
             asyncio.create_task(self.send_ble("HW:?"))
             await asyncio.sleep(0.5)
@@ -720,6 +704,7 @@ class AsyncScannerApp(tk.Tk):
             await asyncio.sleep(0.5)
             asyncio.create_task(self.send_ble("TR:?"))
             await asyncio.sleep(0.5)
+            
         except Exception as e:
             logging.error(f"[BLE]: Connection failed: {e}")
             self.ble_consecutive_failures += 1
