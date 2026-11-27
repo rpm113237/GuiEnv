@@ -644,15 +644,43 @@ class AsyncScannerApp(tk.Tk):
             except Exception as e:
                 logging.debug(f"[BLE]: Failed to query BlueZ state: {e}")
             
-            self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
-            await self.ble_client.connect(timeout=10.0)
+            # Try connecting using bluetoothctl instead of Bleak directly
+            # This may work better when Bleak's connect() hits BlueZ state issues
+            try:
+                import subprocess
+                logging.info(f"[BLE]: Attempting bluetoothctl connect to {target_mac}")
+                result = subprocess.run(
+                    ["bluetoothctl", "connect", target_mac],
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0
+                )
+                logging.info(f"[BLE]: bluetoothctl connect result: {result.stdout}{result.stderr}")
+                
+                if "Connection successful" in result.stdout or "already" in result.stdout.lower():
+                    # Connection established via bluetoothctl
+                    logging.info(f"[BLE]: Successfully connected via bluetoothctl")
+                    # Now create Bleak client to handle notifications
+                    self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
+                    # Don't call connect() again since bluetoothctl already connected
+                    # Just start notifications
+                    await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
+                else:
+                    # bluetoothctl didn't connect, raise exception to trigger error handling
+                    raise Exception(f"bluetoothctl connect failed: {result.stderr}")
+            except Exception as e:
+                logging.debug(f"[BLE]: bluetoothctl connect failed, trying Bleak: {e}")
+                # Fallback: try Bleak's connect
+                self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
+                await self.ble_client.connect(timeout=10.0)
+                await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
+            
             logging.info(f"[BLE]: Connected to '{target_mac}'")
             
             # Reset failure counters on successful connection
             self.ble_consecutive_failures = 0
             self.ble_adapter_reset_attempted = False
             
-            await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
             self.log_to_ui(f"[BLE]: Connected and started notifications")
             self.set_widgets_state(tk.NORMAL)  # Wake up all buttons
             self.ble_stat_lbl.config(text="BLE:Connected.")
