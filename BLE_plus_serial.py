@@ -65,6 +65,7 @@ class AsyncScannerApp(tk.Tk):
         self.ble_scanner: Optional[BleakScanner] = None  # Persistent scanner
         self.ble_consecutive_failures = 0  # Track consecutive connection failures
         self.ble_adapter_reset_attempted = False  # Track if we've tried adapter reset
+        self.ble_reset_after_disconnect = False  # Flag to reset adapter after disconnect
         
         # BTS7960 Motor Driver initialization (pigpio hardware PWM)
         self.pi = None  # pigpio instance
@@ -437,7 +438,7 @@ class AsyncScannerApp(tk.Tk):
             # Reset Bluetooth adapter on startup to clear any stale state from previous sessions
             logging.info("[BLE]: Performing startup Bluetooth adapter reset...")
             await self._reset_bluetooth_adapter()
-            await asyncio.sleep(2.0)  # Wait for adapter to fully restart
+            await asyncio.sleep(5.0)  # Longer wait for adapter to fully restart after power cycle
             
             # Start continuous scanner that runs for the lifetime of the app
             # This runs in background and builds up discovered_devices list
@@ -446,6 +447,11 @@ class AsyncScannerApp(tk.Tk):
             await scanner.start()
             self.ble_scanner = scanner
             logging.info("[BLE]: Scanner started")
+            
+            # Give scanner time to discover devices before first connection attempt
+            # This also gives BlueZ more time to settle after startup reset
+            logging.info("[BLE]: Waiting for initial device discovery...")
+            await asyncio.sleep(5.0)
             
             # Track devices we've tried to connect to (to avoid retrying same one immediately)
             # Only try discovered devices with name "Squeezer" - don't use hardcoded fallback MACs
@@ -459,7 +465,19 @@ class AsyncScannerApp(tk.Tk):
                     if self.ble_client and self.ble_client.is_connected:
                         tried_macs.clear()  # Reset for next connection attempt
                         last_tried_clear = time()
+                        self.ble_reset_after_disconnect = False  # Clear the flag while connected
                         await asyncio.sleep(1)
+                        continue
+                    
+                    # If device just disconnected, trigger adapter reset to clear BlueZ state
+                    # This prevents "Operation already in progress" on reconnection attempts
+                    if self.ble_reset_after_disconnect:
+                        self.ble_reset_after_disconnect = False
+                        logging.info("[BLE]: Device disconnected, clearing BlueZ state with adapter reset")
+                        tried_macs.clear()  # Also clear tried MACs to allow immediate retry
+                        last_tried_clear = time()
+                        await self._reset_bluetooth_adapter()
+                        await asyncio.sleep(2.0)  # Wait for reset to complete
                         continue
                     
                     # Only attempt connection if conditions allow
@@ -469,8 +487,15 @@ class AsyncScannerApp(tk.Tk):
                         time_since_attempt = current_time - self.ble_last_connection_attempt
                         time_since_tried_clear = current_time - last_tried_clear
                         
-                        # After adapter reset, use slightly longer debounce to let scanner restart
-                        debounce_time = 5.0 if self.ble_adapter_reset_attempted else 3.0
+                        # After adapter reset, use much longer debounce to let BlueZ state fully clear
+                        # This prevents immediate "Operation already in progress" errors
+                        debounce_time = 20.0 if self.ble_adapter_reset_attempted else 5.0
+                        
+                        # If we set the reset flag but debounce has passed, clear it to allow normal retry interval
+                        if self.ble_adapter_reset_attempted and time_since_attempt > debounce_time:
+                            logging.debug("[BLE]: Adapter reset debounce complete, allowing normal retry cycle")
+                            self.ble_adapter_reset_attempted = False
+                            self.ble_last_connection_attempt = current_time  # Reset timer for normal retry
                         
                         # Clear tried list after a longer period to allow retrying all MACs
                         if time_since_tried_clear > 30.0:  # Clear after 30 seconds
@@ -499,7 +524,27 @@ class AsyncScannerApp(tk.Tk):
                             if target_mac:
                                 tried_macs.add(target_mac)
                                 self.ble_connecting_to_mac = target_mac
+                                
+                                # Stop the scanner temporarily to prevent BlueZ conflicts
+                                # ("Operation already in progress" is caused by scanner competing with connect)
+                                if self.ble_scanner:
+                                    try:
+                                        await self.ble_scanner.stop()
+                                        logging.debug("[BLE]: Scanner stopped for connection attempt")
+                                        await asyncio.sleep(0.5)  # Let BlueZ settle
+                                    except Exception as e:
+                                        logging.debug(f"[BLE]: Could not stop scanner: {e}")
+                                
                                 await self.ble_connect_name_direct(target_mac)
+                                
+                                # Restart the scanner after connection attempt
+                                try:
+                                    if self.ble_scanner and self.is_running:
+                                        await self.ble_scanner.start()
+                                        logging.debug("[BLE]: Scanner restarted after connection attempt")
+                                except Exception as e:
+                                    logging.debug(f"[BLE]: Could not restart scanner: {e}")
+                                
                                 # Update the timestamp here, after the connection attempt (success or failure)
                                 self.ble_last_connection_attempt = time()
                     
@@ -605,7 +650,39 @@ class AsyncScannerApp(tk.Tk):
             except Exception as e:
                 logging.debug(f"[BLE]: sudo restart failed: {e}")
             
-            # Method 4: Fallback - power cycle the adapter
+            # Method 4: Fallback - use rfkill to fully disable and re-enable BLE
+            logging.info("[BLE]: Attempting rfkill to fully reset Bluetooth...")
+            try:
+                # First check if BLE is blocked
+                result = subprocess.run(
+                    ["rfkill", "list", "bluetooth"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0
+                )
+                logging.debug(f"[BLE]: rfkill status: {result.stdout}")
+                
+                # Soft block Bluetooth
+                subprocess.run(
+                    ["rfkill", "block", "bluetooth"],
+                    capture_output=True,
+                    timeout=2.0
+                )
+                await asyncio.sleep(1.0)
+                
+                # Unblock Bluetooth
+                subprocess.run(
+                    ["rfkill", "unblock", "bluetooth"],
+                    capture_output=True,
+                    timeout=2.0
+                )
+                await asyncio.sleep(2.0)
+                logging.info("[BLE]: rfkill reset complete")
+                return
+            except Exception as e:
+                logging.debug(f"[BLE]: rfkill failed: {e}")
+            
+            # Method 5: Fallback - power cycle the adapter
             logging.info("[BLE]: Falling back to adapter power cycle...")
             try:
                 result = subprocess.run(
@@ -1038,6 +1115,9 @@ class AsyncScannerApp(tk.Tk):
         logging.info("BLE client disconnected.")
         # Clear the MAC tracker to allow reconnection attempts
         self.ble_connecting_to_mac = None
+        # Trigger adapter reset on next supervisor loop iteration to clear BlueZ state
+        # This prevents "Operation already in progress" errors after device disconnect
+        self.ble_reset_after_disconnect = True
         # self.scan_btn.config(state=tk.NORMAL)
         # self.disconnect_btn.config(state=tk.DISABLED)
         self.set_widgets_state(tk.DISABLED)  # Gray out all macros
