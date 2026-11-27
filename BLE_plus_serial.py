@@ -499,11 +499,29 @@ class AsyncScannerApp(tk.Tk):
                 try:
                     if self.ble_client.is_connected:
                         await self.ble_client.disconnect()
-                        await asyncio.sleep(0.5)  # Give BlueZ time to clear the connection
                 except Exception as e:
                     logging.debug(f"[BLE]: Error disconnecting old client: {e}")
-                    await asyncio.sleep(0.5)  # Still wait even if disconnect failed
                 self.ble_client = None
+            
+            # Give BlueZ time to clear any stale connection state
+            await asyncio.sleep(1.0)
+            
+            # Also try to reset at the system level using bluetoothctl
+            try:
+                import subprocess
+                # Try to remove the device from BlueZ's cache
+                result = subprocess.run(
+                    ["bluetoothctl", "remove", target_mac],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0
+                )
+                logging.debug(f"[BLE]: bluetoothctl remove result: {result.stdout}{result.stderr}")
+            except Exception as e:
+                logging.debug(f"[BLE]: bluetoothctl remove failed (expected if not paired): {e}")
+            
+            # Another delay to let BlueZ settle after the removal
+            await asyncio.sleep(0.5)
             
             self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
             await self.ble_client.connect(timeout=10.0)
