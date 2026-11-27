@@ -452,8 +452,11 @@ class AsyncScannerApp(tk.Tk):
                         current_time = time()
                         time_since_attempt = current_time - self.ble_last_connection_attempt
                         
-                        # Increase debounce time to 3 seconds to prevent rapid retries on failed connections
-                        if time_since_attempt > 3.0:
+                        # After adapter reset, use longer debounce to let devices re-advertise
+                        debounce_time = 6.0 if self.ble_adapter_reset_attempted else 3.0
+                        
+                        # Check if debounce has passed
+                        if time_since_attempt > debounce_time:
                             # Clear any stale MAC tracker after debounce expires
                             if self.ble_connecting_to_mac:
                                 self.ble_connecting_to_mac = None
@@ -541,7 +544,7 @@ class AsyncScannerApp(tk.Tk):
                         capture_output=True,
                         timeout=5.0
                     )
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(2.0)  # Longer wait for adapter to fully power down
                     
                     # Power on the adapter
                     subprocess.run(
@@ -550,7 +553,13 @@ class AsyncScannerApp(tk.Tk):
                         timeout=5.0
                     )
                     logging.info("[BLE]: Bluetooth adapter reset complete")
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(3.0)  # Wait longer for adapter to stabilize and devices to re-advertise
+                    
+                    # Clear the scanner cache so it discovers devices fresh
+                    if self.ble_scanner:
+                        logging.debug("[BLE]: Clearing scanner discovered devices cache")
+                        self.ble_scanner.discovered_devices.clear()
+                        
         except Exception as e:
             logging.error(f"[BLE]: Failed to reset Bluetooth adapter: {e}")
     
