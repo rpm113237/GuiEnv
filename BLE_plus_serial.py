@@ -450,8 +450,8 @@ class AsyncScannerApp(tk.Tk):
                         current_time = time()
                         time_since_attempt = current_time - self.ble_last_connection_attempt
                         
-                        # Increase debounce time to 2 seconds to prevent rapid retries on failed connections
-                        if time_since_attempt > 2.0:
+                        # Increase debounce time to 3 seconds to prevent rapid retries on failed connections
+                        if time_since_attempt > 3.0:
                             # Clear any stale MAC tracker after debounce expires
                             if self.ble_connecting_to_mac:
                                 self.ble_connecting_to_mac = None
@@ -467,9 +467,11 @@ class AsyncScannerApp(tk.Tk):
                             
                             # Only attempt connection if it's a NEW MAC (not currently connecting to it)
                             if target_mac and target_mac != self.ble_connecting_to_mac:
-                                self.ble_last_connection_attempt = current_time
+                                # Update timestamp AFTER the attempt completes to properly enforce debounce
                                 self.ble_connecting_to_mac = target_mac
                                 await self.ble_connect_name_direct(target_mac)
+                                # Update the timestamp here, after the connection attempt (success or failure)
+                                self.ble_last_connection_attempt = time()
                     
                     await asyncio.sleep(0.1)  # Check frequently for new devices
                 except Exception as e:
@@ -504,12 +506,27 @@ class AsyncScannerApp(tk.Tk):
                 self.ble_client = None
             
             # Give BlueZ time to clear any stale connection state
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.5)
             
-            # Also try to reset at the system level using bluetoothctl
+            # Try to cancel any in-progress operations at the BlueZ level
             try:
                 import subprocess
-                # Try to remove the device from BlueZ's cache
+                # Disconnect (even if not connected - this cancels in-progress operations)
+                result = subprocess.run(
+                    ["bluetoothctl", "disconnect", target_mac],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0
+                )
+                logging.debug(f"[BLE]: bluetoothctl disconnect result: {result.stdout}{result.stderr}")
+            except Exception as e:
+                logging.debug(f"[BLE]: bluetoothctl disconnect failed: {e}")
+            
+            await asyncio.sleep(0.3)
+            
+            # Try to remove the device from BlueZ's cache
+            try:
+                import subprocess
                 result = subprocess.run(
                     ["bluetoothctl", "remove", target_mac],
                     capture_output=True,
@@ -520,8 +537,8 @@ class AsyncScannerApp(tk.Tk):
             except Exception as e:
                 logging.debug(f"[BLE]: bluetoothctl remove failed (expected if not paired): {e}")
             
-            # Another delay to let BlueZ settle after the removal
-            await asyncio.sleep(0.5)
+            # Give BlueZ time to fully settle after removal
+            await asyncio.sleep(1.0)
             
             # Check BlueZ device state before connecting
             try:
