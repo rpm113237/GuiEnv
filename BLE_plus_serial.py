@@ -495,8 +495,10 @@ class AsyncScannerApp(tk.Tk):
                 try:
                     if self.ble_client.is_connected:
                         await self.ble_client.disconnect()
-                except:
-                    pass
+                        await asyncio.sleep(0.5)  # Give BlueZ time to clear the connection
+                except Exception as e:
+                    logging.debug(f"[BLE]: Error disconnecting old client: {e}")
+                    await asyncio.sleep(0.5)  # Still wait even if disconnect failed
                 self.ble_client = None
             
             self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
