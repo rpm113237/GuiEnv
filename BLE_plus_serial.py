@@ -61,6 +61,7 @@ class AsyncScannerApp(tk.Tk):
         # BLE connection state management
         self.ble_connection_in_progress = False
         self.ble_last_connection_attempt = 0  # Timestamp of last attempt
+        self.ble_connecting_to_mac = None  # Track which MAC we're connecting to
         self.ble_scanner: Optional[BleakScanner] = None  # Persistent scanner
         
         # BTS7960 Motor Driver initialization (pigpio hardware PWM)
@@ -460,8 +461,10 @@ class AsyncScannerApp(tk.Tk):
                                     target_mac = d.address
                                     break
                             
-                            if target_mac:
+                            # Only attempt connection if it's a NEW MAC (not currently connecting to it)
+                            if target_mac and target_mac != self.ble_connecting_to_mac:
                                 self.ble_last_connection_attempt = current_time
+                                self.ble_connecting_to_mac = target_mac
                                 await self.ble_connect_name_direct(target_mac)
                     
                     await asyncio.sleep(0.1)  # Check frequently for new devices
@@ -486,6 +489,16 @@ class AsyncScannerApp(tk.Tk):
         self.ble_connection_in_progress = True
         try:
             logging.info(f"[BLE]: Connecting directly to {target_mac}")
+            
+            # Clean up any stale connection state before attempting new connection
+            if self.ble_client:
+                try:
+                    if self.ble_client.is_connected:
+                        await self.ble_client.disconnect()
+                except:
+                    pass
+                self.ble_client = None
+            
             self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
             await self.ble_client.connect(timeout=10.0)
             logging.info(f"[BLE]: Connected to '{target_mac}'")
@@ -495,6 +508,8 @@ class AsyncScannerApp(tk.Tk):
             self.ble_stat_lbl.config(text="BLE:Connected.")
             logging.info(f"[BLE]: Widgets set to NORMAL after connecting")
             self.mac_lbl.configure(text=target_mac)
+            # Clear the MAC tracker since we successfully connected
+            self.ble_connecting_to_mac = None
             # Send initial query commands
             asyncio.create_task(self.send_ble("HW:?"))
             await asyncio.sleep(0.5)
@@ -512,6 +527,8 @@ class AsyncScannerApp(tk.Tk):
             logging.error(f"[BLE]: Connection failed: {e}")
             self.ble_client = None
             self.mac_lbl.configure(text="00:00:00:00:00:00")
+            # Reset the MAC we were trying to connect to, allow retry after debounce
+            self.ble_connecting_to_mac = None
         finally:
             self.ble_connection_in_progress = False
     
@@ -756,6 +773,8 @@ class AsyncScannerApp(tk.Tk):
         for item in self.table.get_children():
             self.table.delete(item)
         logging.info("BLE client disconnected.")
+        # Clear the MAC tracker to allow reconnection attempts
+        self.ble_connecting_to_mac = None
         # self.scan_btn.config(state=tk.NORMAL)
         # self.disconnect_btn.config(state=tk.DISABLED)
         self.set_widgets_state(tk.DISABLED)  # Gray out all macros
