@@ -676,8 +676,17 @@ class AsyncScannerApp(tk.Tk):
             
             # Connect with longer timeout
             logging.info(f"[BLE]: Calling BleakClient.connect()")
-            await self.ble_client.connect(timeout=15.0)
+            await self.ble_client.connect(timeout=20.0)
             logging.info(f"[BLE]: Connected to '{target_mac}'")
+            
+            # Immediately discover services/characteristics to keep connection alive
+            # Device firmware may abort connection if we don't use it quickly
+            logging.info("[BLE]: Discovering GATT services...")
+            try:
+                services = await self.ble_client.get_services()
+                logging.info(f"[BLE]: Found {len(services)} GATT services")
+            except Exception as e:
+                logging.debug(f"[BLE]: Service discovery failed (non-fatal): {e}")
             
             # Immediately start notifications to keep connection alive
             await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
