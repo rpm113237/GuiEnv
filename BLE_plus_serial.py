@@ -63,6 +63,8 @@ class AsyncScannerApp(tk.Tk):
         self.ble_last_connection_attempt = 0  # Timestamp of last attempt
         self.ble_connecting_to_mac = None  # Track which MAC we're connecting to
         self.ble_scanner: Optional[BleakScanner] = None  # Persistent scanner
+        self.ble_consecutive_failures = 0  # Track consecutive connection failures
+        self.ble_adapter_reset_attempted = False  # Track if we've tried adapter reset
         
         # BTS7960 Motor Driver initialization (pigpio hardware PWM)
         self.pi = None  # pigpio instance
@@ -510,6 +512,48 @@ class AsyncScannerApp(tk.Tk):
         except Exception as e:
             logging.debug(f"[BLE]: DBus cancel failed: {e}")
     
+    async def _reset_bluetooth_adapter(self):
+        """Reset the Bluetooth adapter to clear all stale state."""
+        try:
+            import subprocess
+            # Get the first available Bluetooth adapter
+            result = subprocess.run(
+                ["bluetoothctl", "list"],
+                capture_output=True,
+                text=True,
+                timeout=2.0
+            )
+            # Parse output to get adapter (e.g., "hci0")
+            # Output format: "Controller 00:1A:7D:DA:71:13 my-device"
+            lines = result.stdout.strip().split('\n')
+            if lines and 'Controller' in lines[0]:
+                adapter = lines[0].split()[-1]  # Get the last part (adapter name or hci0)
+                # Actually, bluetoothctl list shows "Controller MAC hostname"
+                # Let's just get the MAC and use that
+                parts = lines[0].split()
+                if len(parts) >= 2:
+                    adapter_mac = parts[1]
+                    logging.info(f"[BLE]: Found adapter {adapter_mac}, attempting reset")
+                    
+                    # Power off the adapter
+                    subprocess.run(
+                        ["bluetoothctl", "power", "off"],
+                        capture_output=True,
+                        timeout=5.0
+                    )
+                    await asyncio.sleep(1.0)
+                    
+                    # Power on the adapter
+                    subprocess.run(
+                        ["bluetoothctl", "power", "on"],
+                        capture_output=True,
+                        timeout=5.0
+                    )
+                    logging.info("[BLE]: Bluetooth adapter reset complete")
+                    await asyncio.sleep(1.0)
+        except Exception as e:
+            logging.error(f"[BLE]: Failed to reset Bluetooth adapter: {e}")
+    
     async def ble_connect_name_direct(self, target_mac: str):
         """Connects directly to a known MAC address (no discovery needed)."""
         if self.ble_connection_in_progress:
@@ -585,6 +629,11 @@ class AsyncScannerApp(tk.Tk):
             self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
             await self.ble_client.connect(timeout=10.0)
             logging.info(f"[BLE]: Connected to '{target_mac}'")
+            
+            # Reset failure counters on successful connection
+            self.ble_consecutive_failures = 0
+            self.ble_adapter_reset_attempted = False
+            
             await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
             self.log_to_ui(f"[BLE]: Connected and started notifications")
             self.set_widgets_state(tk.NORMAL)  # Wake up all buttons
@@ -608,8 +657,20 @@ class AsyncScannerApp(tk.Tk):
             await asyncio.sleep(0.5)
         except Exception as e:
             logging.error(f"[BLE]: Connection failed: {e}")
+            self.ble_consecutive_failures += 1
+            logging.warning(f"[BLE]: Consecutive failures: {self.ble_consecutive_failures}")
+            
             self.ble_client = None
             self.mac_lbl.configure(text="00:00:00:00:00:00")
+            
+            # If we've failed 3+ times with "Operation already in progress", reset the adapter
+            if self.ble_consecutive_failures >= 3 and "InProgress" in str(e) and not self.ble_adapter_reset_attempted:
+                logging.warning("[BLE]: Too many 'Operation already in progress' errors, attempting Bluetooth adapter reset")
+                self.ble_adapter_reset_attempted = True
+                await self._reset_bluetooth_adapter()
+                # Reset failure counter after adapter reset
+                self.ble_consecutive_failures = 0
+            
             # Don't immediately clear the MAC - keep it set so supervisor doesn't retry too fast
             # The supervisor will reset it after the debounce window expires
         finally:
