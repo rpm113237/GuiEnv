@@ -556,7 +556,7 @@ class AsyncScannerApp(tk.Tk):
             
             # Try multiple methods to reset, in order of preference
             
-            # Method 1: Try hciconfig reset (usually doesn't need sudo)
+            # Method 1: Try hciconfig reset (requires sudo, may not work in non-interactive environment)
             try:
                 logging.debug("[BLE]: Attempting hciconfig reset...")
                 result = subprocess.run(
@@ -569,6 +569,8 @@ class AsyncScannerApp(tk.Tk):
                     await asyncio.sleep(2.0)
                     logging.info("[BLE]: Adapter reset via hciconfig successful")
                     return
+                else:
+                    logging.debug(f"[BLE]: hciconfig reset failed: {result.stderr}")
             except Exception as e:
                 logging.debug(f"[BLE]: hciconfig reset failed: {e}")
             
@@ -590,7 +592,7 @@ class AsyncScannerApp(tk.Tk):
             except Exception as e:
                 logging.debug(f"[BLE]: Service restart without sudo failed: {e}")
             
-            # Method 3: Try with sudo -n (non-interactive)
+            # Method 3: Try with sudo -n (non-interactive, may not be configured)
             try:
                 logging.debug("[BLE]: Attempting service restart with sudo -n...")
                 result = subprocess.run(
