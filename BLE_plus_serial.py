@@ -645,52 +645,59 @@ class AsyncScannerApp(tk.Tk):
                 logging.debug(f"[BLE]: Failed to query BlueZ state: {e}")
             
             # Try connecting using bluetoothctl instead of Bleak directly
-            # This may work better when Bleak's connect() hits BlueZ state issues
+            # bluetoothctl connect is non-blocking in BlueZ and handles connection state better
             try:
                 import subprocess
                 logging.info(f"[BLE]: Attempting bluetoothctl connect to {target_mac}")
-                result = subprocess.run(
-                    ["bluetoothctl", "connect", target_mac],
-                    capture_output=True,
-                    text=True,
-                    timeout=30.0  # Increased timeout to allow bluetoothctl time to connect
-                )
-                output = result.stdout + result.stderr
-                logging.info(f"[BLE]: bluetoothctl connect result: {output}")
                 
-                # Check if the connection was attempted - bluetoothctl returns 0 on success
-                if result.returncode == 0:
-                    # Connection established via bluetoothctl
-                    logging.info(f"[BLE]: Successfully connected via bluetoothctl (exit code 0)")
-                    # Verify the device is still connected
-                    await asyncio.sleep(0.5)  # Give BlueZ time to stabilize after connection
-                    
-                    # Check device state
-                    verify_result = subprocess.run(
-                        ["bluetoothctl", "info", target_mac],
-                        capture_output=True,
-                        text=True,
-                        timeout=2.0
+                # Use timeout with asyncio instead of blocking subprocess
+                process = await asyncio.create_subprocess_exec(
+                    "bluetoothctl", "connect", target_mac,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+                
+                try:
+                    stdout, stderr = await asyncio.wait_for(
+                        process.communicate(),
+                        timeout=20.0  # Shorter timeout for async subprocess
                     )
-                    if "Connected: yes" in verify_result.stdout:
-                        logging.info("[BLE]: Device confirmed connected")
-                        # Now create Bleak client to handle notifications
-                        self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
-                        # Don't call connect() again since bluetoothctl already connected
-                        # Just start notifications
-                        await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
+                    output = stdout.decode() + stderr.decode()
+                    logging.info(f"[BLE]: bluetoothctl connect output: {output[:500]}")  # Log first 500 chars
+                    
+                    # bluetoothctl connect exits when connection is established
+                    if process.returncode == 0:
+                        logging.info(f"[BLE]: bluetoothctl connect succeeded (exit code 0)")
+                        # Give BlueZ a moment to stabilize the connection
+                        await asyncio.sleep(1.0)
+                        
+                        # Verify device is connected
+                        result = subprocess.run(
+                            ["bluetoothctl", "info", target_mac],
+                            capture_output=True,
+                            text=True,
+                            timeout=2.0
+                        )
+                        
+                        if "Connected: yes" in result.stdout:
+                            logging.info("[BLE]: Device confirmed connected, setting up notifications")
+                            # Create BleakClient ONLY for notifications, not connection
+                            self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
+                            # Start notifications on already-connected device
+                            await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
+                        else:
+                            raise Exception(f"Device not confirmed connected: {result.stdout}")
                     else:
-                        # Device disconnected after bluetoothctl connect completed
-                        raise Exception(f"Device disconnected after bluetoothctl connect")
-                else:
-                    # bluetoothctl didn't connect, raise exception to trigger error handling
-                    raise Exception(f"bluetoothctl connect failed with exit code {result.returncode}: {output}")
+                        raise Exception(f"bluetoothctl connect failed with exit code {process.returncode}")
+                        
+                except asyncio.TimeoutError:
+                    process.kill()
+                    raise Exception("bluetoothctl connect timed out")
+                    
             except Exception as e:
-                logging.debug(f"[BLE]: bluetoothctl connect failed, trying Bleak: {e}")
-                # Fallback: try Bleak's connect
-                self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
-                await self.ble_client.connect(timeout=10.0)
-                await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
+                logging.error(f"[BLE]: bluetoothctl connect failed: {e}")
+                # Don't fallback to Bleak - if bluetoothctl failed, let the error propagate
+                raise
             
             logging.info(f"[BLE]: Connected to '{target_mac}'")
             
