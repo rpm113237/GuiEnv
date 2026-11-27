@@ -525,25 +525,26 @@ class AsyncScannerApp(tk.Tk):
                                 tried_macs.add(target_mac)
                                 self.ble_connecting_to_mac = target_mac
                                 
-                                # Stop the scanner temporarily to prevent BlueZ conflicts
+                                # Stop the scanner to prevent BlueZ conflicts
                                 # ("Operation already in progress" is caused by scanner competing with connect)
                                 if self.ble_scanner:
                                     try:
                                         await self.ble_scanner.stop()
-                                        logging.debug("[BLE]: Scanner stopped for connection attempt")
-                                        await asyncio.sleep(0.5)  # Let BlueZ settle
+                                        logging.debug("[BLE]: Scanner paused for connection attempt")
                                     except Exception as e:
-                                        logging.debug(f"[BLE]: Could not stop scanner: {e}")
+                                        logging.debug(f"[BLE]: Could not pause scanner: {e}")
                                 
                                 await self.ble_connect_name_direct(target_mac)
                                 
-                                # Restart the scanner after connection attempt
-                                try:
-                                    if self.ble_scanner and self.is_running:
-                                        await self.ble_scanner.start()
-                                        logging.debug("[BLE]: Scanner restarted after connection attempt")
-                                except Exception as e:
-                                    logging.debug(f"[BLE]: Could not restart scanner: {e}")
+                                # Restart scanner only if we successfully connected
+                                if self.ble_client and self.ble_client.is_connected:
+                                    try:
+                                        if self.ble_scanner and self.is_running:
+                                            await self.ble_scanner.start()
+                                            logging.debug("[BLE]: Scanner resumed after successful connection")
+                                    except Exception as e:
+                                        logging.debug(f"[BLE]: Could not resume scanner: {e}")
+                                # else: scanner remains paused for faster retry on next iteration
                                 
                                 # Update the timestamp here, after the connection attempt (success or failure)
                                 self.ble_last_connection_attempt = time()
@@ -650,39 +651,7 @@ class AsyncScannerApp(tk.Tk):
             except Exception as e:
                 logging.debug(f"[BLE]: sudo restart failed: {e}")
             
-            # Method 4: Fallback - use rfkill to fully disable and re-enable BLE
-            logging.info("[BLE]: Attempting rfkill to fully reset Bluetooth...")
-            try:
-                # First check if BLE is blocked
-                result = subprocess.run(
-                    ["rfkill", "list", "bluetooth"],
-                    capture_output=True,
-                    text=True,
-                    timeout=2.0
-                )
-                logging.debug(f"[BLE]: rfkill status: {result.stdout}")
-                
-                # Soft block Bluetooth
-                subprocess.run(
-                    ["rfkill", "block", "bluetooth"],
-                    capture_output=True,
-                    timeout=2.0
-                )
-                await asyncio.sleep(1.0)
-                
-                # Unblock Bluetooth
-                subprocess.run(
-                    ["rfkill", "unblock", "bluetooth"],
-                    capture_output=True,
-                    timeout=2.0
-                )
-                await asyncio.sleep(2.0)
-                logging.info("[BLE]: rfkill reset complete")
-                return
-            except Exception as e:
-                logging.debug(f"[BLE]: rfkill failed: {e}")
-            
-            # Method 5: Fallback - power cycle the adapter
+            # Method 4: Fallback - power cycle the adapter (simpler than rfkill)
             logging.info("[BLE]: Falling back to adapter power cycle...")
             try:
                 result = subprocess.run(
@@ -798,17 +767,26 @@ class AsyncScannerApp(tk.Tk):
             # Connect with longer timeout
             logging.info(f"[BLE]: Calling BleakClient.connect()")
             await self.ble_client.connect(timeout=20.0)
+            
             logging.info(f"[BLE]: Connected to '{target_mac}'")
             
-            # Immediately discover services/characteristics to keep connection alive
-            # Device firmware may abort connection if we don't use it quickly
+            # CRITICAL: Start notifications IMMEDIATELY to prevent device from closing idle connection
+            # Device firmware appears to close connections immediately if no activity
+            try:
+                logging.info("[BLE]: Starting notifications immediately...")
+                await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
+                logging.info("[BLE]: Notifications started successfully")
+            except Exception as e:
+                logging.warning(f"[BLE]: Could not start notifications: {e}")
+                # Non-fatal - try to continue
+            
+            # Discover services while notifications are running (which keeps connection alive)
             logging.info("[BLE]: Discovering GATT services...")
             try:
                 services = await self.ble_client.get_services()
                 logging.info(f"[BLE]: Found {len(list(services))} GATT services")
                 
                 # Try to read a characteristic to demonstrate connection is in use
-                # This might keep the connection alive on devices with auto-disconnect
                 for service in services:
                     for characteristic in service.characteristics:
                         if "read" in characteristic.properties:
@@ -825,8 +803,6 @@ class AsyncScannerApp(tk.Tk):
             except Exception as e:
                 logging.debug(f"[BLE]: Service discovery/read failed (non-fatal): {e}")
             
-            # Immediately start notifications to keep connection alive
-            await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
             self.log_to_ui(f"[BLE]: Connected and started notifications")
             self.set_widgets_state(tk.NORMAL)  # Wake up all buttons
             self.ble_stat_lbl.config(text="BLE:Connected.")
