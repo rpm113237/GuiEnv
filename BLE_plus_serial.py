@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Optional, Dict
 import random
-from time import sleep
+from time import sleep, time
 import tkinter.font as tkfont
 from bleak import BleakClient, BleakScanner
 # no idea why I had to do this below
@@ -57,6 +57,10 @@ class AsyncScannerApp(tk.Tk):
         self.ser_reader: Optional[asyncio.StreamReader] = None
         self.ser_writer: Optional[asyncio.StreamWriter] = None
         self.ble_client: Optional[BleakClient] = None
+        
+        # BLE connection state management
+        self.ble_connection_in_progress = False
+        self.ble_last_connection_attempt = 0  # Timestamp of last attempt
         
         # BTS7960 Motor Driver initialization (pigpio hardware PWM)
         self.pi = None  # pigpio instance
@@ -430,53 +434,74 @@ class AsyncScannerApp(tk.Tk):
             logging.info("BLE supervisor loop is not running.")
         
         while self.is_running:
+            # Only attempt connection if:
+            # 1. Client is not connected
+            # 2. No connection attempt is already in progress
+            # 3. Minimum time has elapsed since last attempt (debounce)
             if not self.ble_client or not self.ble_client.is_connected:
-                if not self.is_scanning:
-                    # await self.scan_for_ble_devices()
+                current_time = time()
+                time_since_attempt = current_time - self.ble_last_connection_attempt
+                
+                if not self.ble_connection_in_progress and time_since_attempt > 0.5:
+                    self.ble_last_connection_attempt = current_time
                     await self.ble_connect_name("Squeezer")
+            
             await asyncio.sleep(1)  # pause between scan cycles / connection checks
     
     async def ble_connect_name(self, name: str):
         """Connects to a BLE device by its advertised name."""
-        target_mac = None
-        devices = await BleakScanner.discover(timeout=1.0)
-        # logging.info(f"[BLE]: Discovered devices: {[d.name for d in devices]}")
-        for d in devices:
-            if d.name == name:
-                target_mac = d.address
-                if target_mac != SCALE_MAC:
-                    logging.info(f"[BLE]: Found '{name}' at {target_mac}")
-                    break
-                else:
-                    logging.info(f"[BLE]: Ignored '{name}' at {target_mac} (matches SCALE_MAC)")
-                    target_mac = None  # Ignore this device and continue searching
-        # logging.info(f"[BLE]: Target MAC for '{name}' is {target_mac}")
-        if target_mac:
-            self.ble_client = BleakClient(target_mac,disconnected_callback=self.on_nus_disconnect)
-            await self.ble_client.connect()
-            logging.info(f"[BLE]: Connected to '{name}' at {target_mac}")
-            await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
-            self.log_to_ui(f"[BLE]: Started notifications for '{name}' at {target_mac}")
-            self.set_widgets_state(tk.NORMAL)  # Wake up all buttons
-            self.ble_stat_lbl.config(text="BLE:Connected.")
-            logging.info(f"[BLE]: Widgets set to NORMAL after connecting to '{name}'")
-            self.mac_lbl.configure(text=target_mac)
-            # self.wakeup()
-            asyncio.create_task(self.send_ble("HW:?"))
-            await asyncio.sleep(0.5)
-            asyncio.create_task(self.send_ble("R:?"))
-            await asyncio.sleep(0.5)
-            asyncio.create_task(self.send_ble("BV:?"))
-            await asyncio.sleep(0.5)
-            asyncio.create_task(self.send_ble("BP:?"))
-            await asyncio.sleep(0.5)
-            asyncio.create_task(self.send_ble("C?:?"))
-            await asyncio.sleep(0.5)
-            asyncio.create_task(self.send_ble("TR:?"))
-            await asyncio.sleep(0.5)
-        else:
-            # self.log_to_ui(f"[BLE]: Device with name '{name}' not found.")
-            self.mac_lbl.configure(text="00:00:00:00:00:00")
+        if self.ble_connection_in_progress:
+            logging.debug("[BLE]: Connection attempt already in progress; skipping")
+            return
+        
+        self.ble_connection_in_progress = True
+        try:
+            target_mac = None
+            devices = await BleakScanner.discover(timeout=2.0)
+            # logging.info(f"[BLE]: Discovered devices: {[d.name for d in devices]}")
+            for d in devices:
+                if d.name == name:
+                    target_mac = d.address
+                    if target_mac != SCALE_MAC:
+                        logging.info(f"[BLE]: Found '{name}' at {target_mac}")
+                        break
+                    else:
+                        logging.info(f"[BLE]: Ignored '{name}' at {target_mac} (matches SCALE_MAC)")
+                        target_mac = None  # Ignore this device and continue searching
+            # logging.info(f"[BLE]: Target MAC for '{name}' is {target_mac}")
+            if target_mac:
+                try:
+                    self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
+                    await self.ble_client.connect()
+                    logging.info(f"[BLE]: Connected to '{name}' at {target_mac}")
+                    await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
+                    self.log_to_ui(f"[BLE]: Started notifications for '{name}' at {target_mac}")
+                    self.set_widgets_state(tk.NORMAL)  # Wake up all buttons
+                    self.ble_stat_lbl.config(text="BLE:Connected.")
+                    logging.info(f"[BLE]: Widgets set to NORMAL after connecting to '{name}'")
+                    self.mac_lbl.configure(text=target_mac)
+                    # self.wakeup()
+                    asyncio.create_task(self.send_ble("HW:?"))
+                    await asyncio.sleep(0.5)
+                    asyncio.create_task(self.send_ble("R:?"))
+                    await asyncio.sleep(0.5)
+                    asyncio.create_task(self.send_ble("BV:?"))
+                    await asyncio.sleep(0.5)
+                    asyncio.create_task(self.send_ble("BP:?"))
+                    await asyncio.sleep(0.5)
+                    asyncio.create_task(self.send_ble("C?:?"))
+                    await asyncio.sleep(0.5)
+                    asyncio.create_task(self.send_ble("TR:?"))
+                    await asyncio.sleep(0.5)
+                except Exception as e:
+                    logging.error(f"[BLE]: Connection failed: {e}")
+                    self.ble_client = None
+                    self.mac_lbl.configure(text="00:00:00:00:00:00")
+            else:
+                # self.log_to_ui(f"[BLE]: Device with name '{name}' not found.")
+                self.mac_lbl.configure(text="00:00:00:00:00:00")
+        finally:
+            self.ble_connection_in_progress = False
 
    
 
