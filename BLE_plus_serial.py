@@ -177,7 +177,7 @@ class AsyncScannerApp(tk.Tk):
         """Builds the terminal frame for displaying received data."""
         
         middle_frame = ttk.LabelFrame(self, text=" TX/RX ", labelanchor = 'n',relief ='raised', borderwidth=5)
-        middle_frame.pack(fill=tk.X, expand=False, padx=10, pady=5)
+        middle_frame.pack(fill=tk.X, expand=True, padx=10, pady=5)
 
         self.terminal = tk.Text(middle_frame, wrap=tk.WORD, state=tk.DISABLED, bg="grey10", relief="raised", bd=5,
                                 fg="#00ff00", font=("Consolas", 10, 'bold'))
@@ -483,11 +483,21 @@ class AsyncScannerApp(tk.Tk):
                     # This prevents "Operation already in progress" on reconnection attempts
                     if self.ble_reset_after_disconnect:
                         self.ble_reset_after_disconnect = False
-                        logging.info("[BLE]: Device disconnected, clearing BlueZ state with adapter reset")
+                        logging.info("[BLE]: Device disconnected, restarting scan for reconnect")
                         tried_macs.clear()  # Also clear tried MACs to allow immediate retry
                         last_tried_clear = time()
-                        await self._reset_bluetooth_adapter(skip_sudo=True)
-                        await asyncio.sleep(2.0)  # Wait for reset to complete
+                        # No adapter power cycle: it wipes BlueZ's device cache and the scan session,
+                        # so the device is never rediscovered. Just refresh the scanner.
+                        try:
+                            await scanner.stop()
+                        except Exception as e:
+                            logging.debug(f"[BLE]: Scanner stop failed: {e}")
+                        await asyncio.sleep(0.5)
+                        try:
+                            await scanner.start()
+                        except Exception as e:
+                            logging.warning(f"[BLE]: Scanner restart failed: {e}")
+                        self.ble_last_connection_attempt = time() - 5.0  # allow retry after ~discovery time
                         continue
                     
                     # Only attempt connection if conditions allow
@@ -632,9 +642,10 @@ class AsyncScannerApp(tk.Tk):
             try:
                 logging.debug("[BLE]: Attempting systemctl restart without sudo...")
                 result = subprocess.run(
-                    ["systemctl", "restart", "bluetooth"],
+                    ["systemctl", "--no-ask-password", "restart", "bluetooth"],
                     capture_output=True,
                     text=True,
+                    stdin=subprocess.DEVNULL,
                     timeout=5.0
                 )
                 if result.returncode == 0:
@@ -651,9 +662,10 @@ class AsyncScannerApp(tk.Tk):
                 try:
                     logging.debug("[BLE]: Attempting service restart with sudo -n...")
                     result = subprocess.run(
-                        ["sudo", "-n", "systemctl", "restart", "bluetooth"],
+                        ["sudo", "-n", "systemctl", "--no-ask-password", "restart", "bluetooth"],
                         capture_output=True,
                         text=True,
+                        stdin=subprocess.DEVNULL,
                         timeout=5.0
                     )
                     if result.returncode == 0:
