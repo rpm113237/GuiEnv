@@ -66,6 +66,7 @@ class AsyncScannerApp(tk.Tk):
         self.ble_consecutive_failures = 0  # Track consecutive connection failures
         self.ble_adapter_reset_attempted = False  # Track if we've tried adapter reset
         self.ble_reset_after_disconnect = False  # Flag to reset adapter after disconnect
+        self.ble_connection_handshake_start = None  # Track when connect() was called for handshake logging suppression
         
         # BTS7960 Motor Driver initialization (pigpio hardware PWM)
         self.pi = None  # pigpio instance
@@ -760,15 +761,50 @@ class AsyncScannerApp(tk.Tk):
             # Short delay for BlueZ to clear the disconnect
             await asyncio.sleep(0.3)
             
-            # Create a fresh BleakClient and connect
+            # Pre-connect using bluetoothctl to establish LE connection quickly
+            # This avoids Bleak's internal service discovery which triggers device disconnect
+            logging.info(f"[BLE]: Pre-connecting with bluetoothctl...")
+            try:
+                import subprocess
+                result = subprocess.run(
+                    ["bluetoothctl", "connect", target_mac],
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0
+                )
+                # bluetoothctl connect is async but returns immediately
+                # Look for success indicators in output
+                if "Connection successful" in result.stdout or "already connected" in result.stdout.lower():
+                    logging.info(f"[BLE]: bluetoothctl pre-connect successful")
+                    await asyncio.sleep(1.0)  # Wait for connection to stabilize
+                elif result.returncode == 0:
+                    logging.info(f"[BLE]: bluetoothctl pre-connect returned success")
+                    await asyncio.sleep(0.5)
+                else:
+                    logging.debug(f"[BLE]: bluetoothctl pre-connect output: {result.stdout}{result.stderr}")
+            except subprocess.TimeoutExpired:
+                logging.warning("[BLE]: bluetoothctl pre-connect timed out")
+            except Exception as e:
+                logging.debug(f"[BLE]: bluetoothctl pre-connect failed: {e}")
+                # Non-fatal - continue with Bleak connect anyway
+            
+            # Now create Bleak client - connection should already be established by bluetoothctl
+            # Bleak will use the existing connection instead of trying to establish a new one
             logging.info(f"[BLE]: Creating BleakClient for {target_mac}")
             self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
             
-            # Connect with longer timeout
+            # Mark that we're in the connection handshake phase (5 second window)
+            # During this time, we suppress disconnect logging as it's device firmware behavior
+            self.ble_connection_handshake_start = time()
+            
+            # Connect 
             logging.info(f"[BLE]: Calling BleakClient.connect()")
             await self.ble_client.connect(timeout=20.0)
             
             logging.info(f"[BLE]: Connected to '{target_mac}'")
+            
+            # Handshake phase is complete; allow normal disconnect logging
+            self.ble_connection_handshake_start = None
             
             # CRITICAL: Start notifications IMMEDIATELY to prevent device from closing idle connection
             # Device firmware appears to close connections immediately if no activity
@@ -780,28 +816,17 @@ class AsyncScannerApp(tk.Tk):
                 logging.warning(f"[BLE]: Could not start notifications: {e}")
                 # Non-fatal - try to continue
             
-            # Discover services while notifications are running (which keeps connection alive)
-            logging.info("[BLE]: Discovering GATT services...")
+            # Log discovered services (Bleak already cached them during connect)
+            # Don't call get_services() again - we already have them
+            logging.info("[BLE]: Connection established, notifications running")
             try:
-                services = await self.ble_client.get_services()
-                logging.info(f"[BLE]: Found {len(list(services))} GATT services")
-                
-                # Try to read a characteristic to demonstrate connection is in use
-                for service in services:
-                    for characteristic in service.characteristics:
-                        if "read" in characteristic.properties:
-                            try:
-                                logging.debug(f"[BLE]: Reading characteristic {characteristic.uuid}...")
-                                value = await self.ble_client.read_gatt_char(characteristic)
-                                logging.info(f"[BLE]: Successfully read characteristic {characteristic.uuid}")
-                                break  # Got one, that's enough
-                            except Exception as e:
-                                logging.debug(f"[BLE]: Could not read {characteristic.uuid}: {e}")
-                                continue
-                        if characteristic.properties.get("read"):
-                            break  # Exit outer loop too
+                services = self.ble_client.services
+                if services:
+                    logging.info(f"[BLE]: Found {len(list(services))} GATT services")
+                else:
+                    logging.debug("[BLE]: No cached services available yet")
             except Exception as e:
-                logging.debug(f"[BLE]: Service discovery/read failed (non-fatal): {e}")
+                logging.debug(f"[BLE]: Could not access cached services: {e}")
             
             self.log_to_ui(f"[BLE]: Connected and started notifications")
             self.set_widgets_state(tk.NORMAL)  # Wake up all buttons
@@ -1077,26 +1102,32 @@ class AsyncScannerApp(tk.Tk):
             btn.config(state=state)
             
     def on_nus_disconnect(self, client):
-        if not self.ser_reader:
-            self.ser_stat_lbl.config(text="Disconnected ❌")
+        # During connection handshake (first 5 seconds), device may show rapid disconnects
+        # as part of BlueZ connection protocol - this is expected and not a real error
+        in_handshake = (self.ble_connection_handshake_start and 
+                       time() - self.ble_connection_handshake_start < 5.0)
+        
+        if not in_handshake:
+            # Only log real disconnects outside of handshake phase
+            if not self.ser_reader:
+                self.ser_stat_lbl.config(text="Disconnected ❌")
+                self.SF_lbl.configure(text="SF:--.--")
+            self.ble_stat_lbl.config(text="Disconnected ❌")
+            self.mac_lbl.configure(text="00:00:00:00:00:00")
+            self.HF_lbl.configure(text="HF:--.--")
             self.SF_lbl.configure(text="SF:--.--")
-        self.ble_stat_lbl.config(text="Disconnected ❌")
-        self.mac_lbl.configure(text="00:00:00:00:00:00")
-        self.HF_lbl.configure(text="HF:--.--")
-        self.SF_lbl.configure(text="SF:--.--")
-        self.delta_lbl.configure(text="Δ:--.--")
-        self.log_to_ui("[SYS] BLE Disconnected")
-        for item in self.table.get_children():
-            self.table.delete(item)
-        logging.info("BLE client disconnected.")
+            self.delta_lbl.configure(text="Δ:--.--")
+            self.log_to_ui("[SYS] BLE Disconnected")
+            for item in self.table.get_children():
+                self.table.delete(item)
+            logging.info("BLE client disconnected.")
+            self.set_widgets_state(tk.DISABLED)  # Gray out all macros
+        
         # Clear the MAC tracker to allow reconnection attempts
         self.ble_connecting_to_mac = None
         # Trigger adapter reset on next supervisor loop iteration to clear BlueZ state
         # This prevents "Operation already in progress" errors after device disconnect
         self.ble_reset_after_disconnect = True
-        # self.scan_btn.config(state=tk.NORMAL)
-        # self.disconnect_btn.config(state=tk.DISABLED)
-        self.set_widgets_state(tk.DISABLED)  # Gray out all macros
         
 
     async def gui_updater_loop(self):
