@@ -445,8 +445,9 @@ class AsyncScannerApp(tk.Tk):
         
         try:
             # Reset Bluetooth adapter on startup to clear any stale state from previous sessions
+            # Skip sudo methods during startup to avoid password prompts in GUI context
             logging.info("[BLE]: Performing startup Bluetooth adapter reset...")
-            await self._reset_bluetooth_adapter()
+            await self._reset_bluetooth_adapter(skip_sudo=True)
             await asyncio.sleep(5.0)  # Longer wait for adapter to fully restart after power cycle
             
             # Start continuous scanner that runs for the lifetime of the app
@@ -485,7 +486,7 @@ class AsyncScannerApp(tk.Tk):
                         logging.info("[BLE]: Device disconnected, clearing BlueZ state with adapter reset")
                         tried_macs.clear()  # Also clear tried MACs to allow immediate retry
                         last_tried_clear = time()
-                        await self._reset_bluetooth_adapter()
+                        await self._reset_bluetooth_adapter(skip_sudo=True)
                         await asyncio.sleep(2.0)  # Wait for reset to complete
                         continue
                     
@@ -595,8 +596,12 @@ class AsyncScannerApp(tk.Tk):
         except Exception as e:
             logging.debug(f"[BLE]: DBus cancel failed: {e}")
     
-    async def _reset_bluetooth_adapter(self):
-        """Reset the Bluetooth adapter to clear all stale state."""
+    async def _reset_bluetooth_adapter(self, skip_sudo=False):
+        """Reset the Bluetooth adapter to clear all stale state.
+        
+        Args:
+            skip_sudo: If True, skip methods requiring sudo (useful for startup in GUI context)
+        """
         try:
             import subprocess
             
@@ -605,22 +610,23 @@ class AsyncScannerApp(tk.Tk):
             # Try multiple methods to reset, in order of preference
             
             # Method 1: Try hciconfig reset (requires sudo, may not work in non-interactive environment)
-            try:
-                logging.debug("[BLE]: Attempting hciconfig reset...")
-                result = subprocess.run(
-                    ["hciconfig", "hci0", "reset"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5.0
-                )
-                if result.returncode == 0:
-                    await asyncio.sleep(2.0)
-                    logging.info("[BLE]: Adapter reset via hciconfig successful")
-                    return
-                else:
-                    logging.debug(f"[BLE]: hciconfig reset failed: {result.stderr}")
-            except Exception as e:
-                logging.debug(f"[BLE]: hciconfig reset failed: {e}")
+            if not skip_sudo:
+                try:
+                    logging.debug("[BLE]: Attempting hciconfig reset...")
+                    result = subprocess.run(
+                        ["hciconfig", "hci0", "reset"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5.0
+                    )
+                    if result.returncode == 0:
+                        await asyncio.sleep(2.0)
+                        logging.info("[BLE]: Adapter reset via hciconfig successful")
+                        return
+                    else:
+                        logging.debug(f"[BLE]: hciconfig reset failed: {result.stderr}")
+                except Exception as e:
+                    logging.debug(f"[BLE]: hciconfig reset failed: {e}")
             
             # Method 2: Try restarting bluetoothd without sudo
             try:
@@ -640,27 +646,28 @@ class AsyncScannerApp(tk.Tk):
             except Exception as e:
                 logging.debug(f"[BLE]: Service restart without sudo failed: {e}")
             
-            # Method 3: Try with sudo -n (non-interactive, may not be configured)
-            try:
-                logging.debug("[BLE]: Attempting service restart with sudo -n...")
-                result = subprocess.run(
-                    ["sudo", "-n", "systemctl", "restart", "bluetooth"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5.0
-                )
-                if result.returncode == 0:
-                    await asyncio.sleep(3.0)
-                    logging.info("[BLE]: bluetoothd service restarted with sudo")
-                    return
-                else:
-                    logging.debug(f"[BLE]: sudo restart failed: {result.stderr}")
-            except subprocess.TimeoutExpired:
-                logging.debug("[BLE]: sudo restart timed out")
-            except Exception as e:
-                logging.debug(f"[BLE]: sudo restart failed: {e}")
+            # Method 3: Try with sudo -n (non-interactive, only if not skipped)
+            if not skip_sudo:
+                try:
+                    logging.debug("[BLE]: Attempting service restart with sudo -n...")
+                    result = subprocess.run(
+                        ["sudo", "-n", "systemctl", "restart", "bluetooth"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5.0
+                    )
+                    if result.returncode == 0:
+                        await asyncio.sleep(3.0)
+                        logging.info("[BLE]: bluetoothd service restarted with sudo")
+                        return
+                    else:
+                        logging.debug(f"[BLE]: sudo restart failed: {result.stderr}")
+                except subprocess.TimeoutExpired:
+                    logging.debug("[BLE]: sudo restart timed out")
+                except Exception as e:
+                    logging.debug(f"[BLE]: sudo restart failed: {e}")
             
-            # Method 4: Fallback - power cycle the adapter (simpler than rfkill)
+            # Method 4: Fallback - power cycle the adapter (simpler than rfkill, no sudo needed)
             logging.info("[BLE]: Falling back to adapter power cycle...")
             try:
                 result = subprocess.run(
@@ -876,7 +883,7 @@ class AsyncScannerApp(tk.Tk):
             if self.ble_consecutive_failures >= 3 and "InProgress" in str(e) and not self.ble_adapter_reset_attempted:
                 logging.warning("[BLE]: Too many 'Operation already in progress' errors, attempting Bluetooth adapter reset")
                 self.ble_adapter_reset_attempted = True
-                await self._reset_bluetooth_adapter()
+                await self._reset_bluetooth_adapter(skip_sudo=True)
                 # Reset failure counter after adapter reset
                 self.ble_consecutive_failures = 0
             
