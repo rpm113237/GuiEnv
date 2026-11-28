@@ -772,23 +772,33 @@ class AsyncScannerApp(tk.Tk):
             # Pre-connect using bluetoothctl to establish LE connection quickly
             # This avoids Bleak's internal service discovery which triggers device disconnect
             logging.info(f"[BLE]: Pre-connecting with bluetoothctl...")
-            # First, disconnect any existing connection to clear BlueZ state
-            # This prevents "already connected" conflicts when Bleak tries to connect
+            # Only disconnect if device is already connected (stuck state recovery)
+            # Otherwise, let Bleak connect to a fresh device
             try:
                 import subprocess
-                result = subprocess.run(
-                    ["bluetoothctl", "disconnect", target_mac],
+                # Check if device is stuck in "connected" state
+                info_result = subprocess.run(
+                    ["bluetoothctl", "info", target_mac],
                     capture_output=True,
                     text=True,
                     timeout=5.0
                 )
-                if "Disconnection successful" in result.stdout or result.returncode == 0:
-                    logging.debug(f"[BLE]: Disconnected any existing connection")
-                    await asyncio.sleep(0.5)  # Wait for disconnect to process
+                
+                # If device shows "Connected: yes", disconnect it to clear the stuck state
+                if "Connected: yes" in info_result.stdout:
+                    logging.debug(f"[BLE]: Device stuck in 'connected' state, disconnecting to clear...")
+                    disc_result = subprocess.run(
+                        ["bluetoothctl", "disconnect", target_mac],
+                        capture_output=True,
+                        text=True,
+                        timeout=5.0
+                    )
+                    await asyncio.sleep(1.0)  # Wait for disconnect to complete
+                    logging.debug(f"[BLE]: Device cleared from stuck state")
                 else:
-                    logging.debug(f"[BLE]: Device was not connected, proceeding...")
+                    logging.debug(f"[BLE]: Device not stuck, proceeding with fresh connection")
             except Exception as e:
-                logging.debug(f"[BLE]: Pre-disconnect failed (non-fatal): {e}")
+                logging.debug(f"[BLE]: State check/clear failed (non-fatal): {e}")
             
             # Now try to establish connection via Bleak
             # Create Bleak client
