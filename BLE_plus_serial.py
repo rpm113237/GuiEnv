@@ -102,7 +102,9 @@ class AsyncScannerApp(tk.Tk):
 
         # UI Initialization
         self.title("Squeezer GUI with Serial")
-        self.geometry("800x1280")
+        # self.geometry("1280x800")
+        self.attributes('-zoomed', True)
+        # self.state('zoomed')
                
         # Track all dynamically generated preset buttons for mass state tracking
         self.macro_buttons = []
@@ -113,9 +115,8 @@ class AsyncScannerApp(tk.Tk):
         self.build_connection_controls()
         self.build_terminal_frame()
         self.build_macro_frame()
-        self.build_manual_transmit_frame()        
-    
-    #         print("Available themes:", self.style.theme_names())
+        self.build_manual_transmit_frame()
+
     def build_connection_controls(self):
         """Builds the connection controls panel."""
             # --- 1. Connection Controls Panel ---
@@ -175,25 +176,31 @@ class AsyncScannerApp(tk.Tk):
     def build_terminal_frame(self):
         """Builds the terminal frame for displaying received data."""
         
-        middle_frame = ttk.LabelFrame(self, text=" Received Data (TX) ", labelanchor = 'n',relief ='raised', borderwidth=5)
+        middle_frame = ttk.LabelFrame(self, text=" TX/RX ", labelanchor = 'n',relief ='raised', borderwidth=5)
         middle_frame.pack(fill=tk.X, expand=False, padx=10, pady=5)
 
         self.terminal = tk.Text(middle_frame, wrap=tk.WORD, state=tk.DISABLED, bg="grey10", relief="raised", bd=5,
                                 fg="#00ff00", font=("Consolas", 10, 'bold'))
-        self.terminal.pack(side = tk.LEFT,fill=tk.BOTH, expand=True, padx=5, pady=5)
+        # self.terminal.pack(side = tk.LEFT,fill=tk.BOTH, expand=True, padx=5, pady=5)
+        middle_frame.grid_rowconfigure(0, weight=1)
+        middle_frame.grid_columnconfigure(0, weight=1)
+        self.terminal.grid(row=0, column=0, sticky='nsew')
         
         #2b-----calib frame        
         # calib_frame = ttk.LabelFrame(self, style="Custom.TLabelframe",text="Calibration Frame", labelanchor ='n')
         calib_frame = tk.LabelFrame(
-        self, text="Calibration Frame", labelanchor="n",
+        middle_frame, text="Calibration Frame", labelanchor="n",
         bg="#f0f0f0", fg="magenta",
         font=("Helvetica", 16, "bold"),
         borderwidth=8, relief="raised",
         highlightbackground="red", highlightthickness=2,
         )
-        calib_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+        # calib_frame.pack(side = tk.LEFT, fill=tk.BOTH, expand=True, padx=10, pady=5)
+        calib_frame.grid_rowconfigure(0, weight=1)
+        calib_frame.grid_columnconfigure(0, weight=1)
+        calib_frame.grid(row=0, column=1, sticky='nsew', padx=10, pady=5)
         CalCkframe = ttk.Frame(calib_frame, relief="sunken")
-        CalCkframe.pack(padx=20)
+        CalCkframe.grid(row=0, column=0, padx=20, sticky='nsew')
 #         self.calib_lbl = tk.Text(calib_frame, wrap=tk.WORD, state=tk.DISABLED, bg="light blue", relief="raised", bd=5,
 #                                 fg="#00ff00", font=("Consolas", 10, 'bold'))
 #         self.calib_lbl.pack(padx=5, pady=5)
@@ -210,7 +217,7 @@ class AsyncScannerApp(tk.Tk):
 
         
         calibhdr_frame = ttk.Frame(calib_frame,relief ='raised',borderwidth=15)        
-        calibhdr_frame.pack(fill=tk.X,padx=10, pady=10)
+        calibhdr_frame.grid(row=1, column=0, sticky='nsew', padx=10, pady=10)
         
         self.autocal_start_lbl=tk.Label(calibhdr_frame,font =('Arial',16,'bold'), text="Start\n(lbs)", bg='light green',fg='magenta')
         self.autocal_start_lbl.pack(side =tk.LEFT)
@@ -275,7 +282,8 @@ class AsyncScannerApp(tk.Tk):
         self.calib_Auto_btn.pack(side=tk.RIGHT, padx=5)      
         
         calibdata_frame = ttk.LabelFrame(calib_frame, labelanchor = 'n',text = 'calib data',style='Custom.TLabelframe',)        
-        calibdata_frame.pack(fill = tk.X, padx=2, pady=2)
+        # calibdata_frame.pack(fill = tk.X, padx=2, pady=2)
+        calibdata_frame.grid(row=2, column=0, sticky='nsew', padx=2, pady=2)
         
         # 2. Define Columns
         # Use internal IDs for code management; these do not have to be the text
@@ -367,7 +375,7 @@ class AsyncScannerApp(tk.Tk):
         bottom_frame.pack(fill=tk.X, padx=10, pady=10)
 
         self.input_entry = ttk.Entry(bottom_frame)
-        self.input_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5, pady=5)
+        self.input_entry.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5, pady=5)
         self.input_entry.bind("<Return>", lambda event: asyncio.create_task(self.send_manual_input()))
 
         self.send_btn = ttk.Button(
@@ -764,32 +772,26 @@ class AsyncScannerApp(tk.Tk):
             # Pre-connect using bluetoothctl to establish LE connection quickly
             # This avoids Bleak's internal service discovery which triggers device disconnect
             logging.info(f"[BLE]: Pre-connecting with bluetoothctl...")
+            # First, disconnect any existing connection to clear BlueZ state
+            # This prevents "already connected" conflicts when Bleak tries to connect
             try:
                 import subprocess
                 result = subprocess.run(
-                    ["bluetoothctl", "connect", target_mac],
+                    ["bluetoothctl", "disconnect", target_mac],
                     capture_output=True,
                     text=True,
-                    timeout=15.0
+                    timeout=5.0
                 )
-                # bluetoothctl connect is async but returns immediately
-                # Look for success indicators in output
-                if "Connection successful" in result.stdout or "already connected" in result.stdout.lower():
-                    logging.info(f"[BLE]: bluetoothctl pre-connect successful")
-                    await asyncio.sleep(1.0)  # Wait for connection to stabilize
-                elif result.returncode == 0:
-                    logging.info(f"[BLE]: bluetoothctl pre-connect returned success")
-                    await asyncio.sleep(0.5)
+                if "Disconnection successful" in result.stdout or result.returncode == 0:
+                    logging.debug(f"[BLE]: Disconnected any existing connection")
+                    await asyncio.sleep(0.5)  # Wait for disconnect to process
                 else:
-                    logging.debug(f"[BLE]: bluetoothctl pre-connect output: {result.stdout}{result.stderr}")
-            except subprocess.TimeoutExpired:
-                logging.warning("[BLE]: bluetoothctl pre-connect timed out")
+                    logging.debug(f"[BLE]: Device was not connected, proceeding...")
             except Exception as e:
-                logging.debug(f"[BLE]: bluetoothctl pre-connect failed: {e}")
-                # Non-fatal - continue with Bleak connect anyway
+                logging.debug(f"[BLE]: Pre-disconnect failed (non-fatal): {e}")
             
-            # Now create Bleak client - connection should already be established by bluetoothctl
-            # Bleak will use the existing connection instead of trying to establish a new one
+            # Now try to establish connection via Bleak
+            # Create Bleak client
             logging.info(f"[BLE]: Creating BleakClient for {target_mac}")
             self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
             
@@ -991,10 +993,10 @@ class AsyncScannerApp(tk.Tk):
             # decoded_text = data.decode("utf-8").strip()
             SQzrlist=decoded_text.split(':')
             
-            # if(SQzrlist[0]!='HF'):
-            # #     logging.info(f"Received Sqzrlist: {SQzrlist} decoded_text: {decoded_text}")
-            # #     self.log_to_ui(f"[RX_BLE]: {decoded_text}")
-            #     logging.info(f"[RX-BLE]:non-HF data: {decoded_text}")
+            if(SQzrlist[0]!='HF'):
+            # logging.info(f"Received Sqzrlist: {SQzrlist} decoded_text: {decoded_text}")
+                self.log_to_ui(f"[RX_BLE]: {decoded_text}")
+                logging.info(f"[RX-BLE]:non-HF data: {decoded_text}")
             if SQzrlist[0]=='HF':
                 self.HF_lbl.config(text=decoded_text)
                 splitHF=decoded_text.split(':')
