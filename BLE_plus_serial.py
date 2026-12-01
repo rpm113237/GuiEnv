@@ -38,7 +38,7 @@ SCALE_MAC="10:20:BA:2E:6D:A5"
 BTS7960_IN1 = 23  # GPIO 23 - Control direction (forward)
 BTS7960_IN2 = 24  # GPIO 24 - Control direction (reverse)
 BTS7960_EN = 18   # GPIO 18 - True Hardware PWM0 for speed control (alternative: GPIO 12)
-BTS7960_PWM_FREQ = 1000  # PWM frequency in Hz (true hardware PWM)
+BTS7960_PWM_FREQ = 20  # PWM frequency in Hz (true hardware PWM)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 logging.getLogger("asyncio").setLevel(logging.INFO)
@@ -50,12 +50,15 @@ class AsyncScannerApp(tk.Tk):
         
         self.serial_port = serial_port
         self.attempt =0
+        self.serial_sample_evt = asyncio.Event()  # set by read_serial_loop on each new SF sample
+        self.auto_task: Optional[asyncio.Task] = None  # running AutoSendLoop, cancelled by STOP
         self.HFVal=0
         self.SFVal=0
         
         # Hardware communication objects
         self.ser_reader: Optional[asyncio.StreamReader] = None
         self.ser_writer: Optional[asyncio.StreamWriter] = None
+        self.serial_read_task: Optional[asyncio.Task] = None
         self.ble_client: Optional[BleakClient] = None
         
         # BLE connection state management
@@ -81,7 +84,8 @@ class AsyncScannerApp(tk.Tk):
         self.style.configure('TLabel', background = 'light blue', foreground='magenta',font =('Helvetica',12,'bold'))
         self.style.configure('TLabelFrame', relief='raised', borderwidth =5)
         self.style.configure("TFrame", background ='light blue', bordercolor='yellow',borderwidth = 50, relief='groove')
-        self.style.configure("Warning.TButton", foreground = 'red', background='light yellow', font=('Helvetica',16,'bold'))
+        self.style.configure("WarningRD.TButton", foreground = 'red', background='light yellow', font=('Helvetica',16,'bold'))
+        self.style.configure("WarningGN.TButton", foreground='green', background='light yellow', font=('Helvetica',16,'bold'))
         # Configure the 'Treeview.Heading' style globally
         self.style.configure("Treeview.Heading",background="light blue",foreground="green",font=("Helvetica", 11, "bold"))
         # Configure the frame container style
@@ -214,31 +218,54 @@ class AsyncScannerApp(tk.Tk):
             # command=lambda: asyncio.create_task(self.send_ble('C:'+f"{self.SFVal:.2f}"))
             command = lambda: self.SndMacroCmd('C:'+f"{self.SFVal:.2f}"))                   
         self.calib_CalCk_btn.pack(side= tk.RIGHT,padx=5)
+        self.calibtare_lbl=tk.Label(CalCkframe, text="Tare\n----", bg='pink',fg='blue', font=("Helvetica", 16, "bold"))
+        self.calibtare_lbl.pack(side=tk.RIGHT, padx=5, pady=5)
 
         
         calibhdr_frame = ttk.Frame(calib_frame,relief ='raised',borderwidth=15)        
         calibhdr_frame.grid(row=1, column=0, sticky='nsew', padx=10, pady=10)
         
         self.autocal_start_lbl=tk.Label(calibhdr_frame,font =('Arial',16,'bold'), text="Start\n(lbs)", bg='light green',fg='magenta')
-        self.autocal_start_lbl.pack(side =tk.LEFT)
+        self.autocal_start_lbl.grid(row=0, column=0, sticky='w', padx=5, pady=1)
         self.autocal_start_ent = tk.Entry(calibhdr_frame, width =5,font=("Helvetica", 16, "bold"))
-        self.autocal_start_ent.insert(0,'10')
-        self.autocal_start_ent.pack(side=tk.LEFT, padx=(10))
+        self.autocal_start_ent.insert(0,'20')
+        self.autocal_start_ent.grid(row=1, column=0, sticky='w', padx=5, pady=1)
         
         self.autocal_step_lbl=tk.Label(calibhdr_frame, font = ('Arial',16, 'bold'), text="Step\n(lbs)", bg='pink',fg='blue')
-        self.autocal_step_lbl.pack(side =tk.LEFT)
+        self.autocal_step_lbl.grid(row=0, column=2, sticky='w', padx=5, pady=5)
         self.autocal_step_ent = tk.Entry(calibhdr_frame, width =5,font=("Helvetica", 16, "bold"))
         self.autocal_step_ent.insert(0,'20')
-        self.autocal_step_ent.pack(side=tk.LEFT, padx=(0,10))
+        self.autocal_step_ent.grid(row=1, column=2, sticky='w', padx=5, pady=5)
         
-        self.autocal_numstep_lbl=tk.Label(calibhdr_frame, text="Num\nSteps", bg='pink',fg='blue')
-        self.autocal_numstep_lbl.pack(side =tk.LEFT)
-        self.autocal_numstep_ent = tk.Entry(calibhdr_frame, width =5,font=("Helvetica", 11, "bold"))
+        self.autocal_numstep_lbl=tk.Label(calibhdr_frame, text="Num\nSteps", bg='pink',fg='blue', font=("Helvetica", 16, "bold"))
+        self.autocal_numstep_lbl.grid(row=0, column=4, sticky='w', padx=5, pady=5)
+        self.autocal_numstep_ent = tk.Entry(calibhdr_frame, width =5,font=("Helvetica", 16, "bold"))
         self.autocal_numstep_ent.insert(0,'7')
-        self.autocal_numstep_ent.pack(side=tk.LEFT, padx=(0,10))
-        
-        self.calibtare_lbl=tk.Label(calibhdr_frame, text="Tare\n----", bg='pink',fg='blue')
-        self.calibtare_lbl.pack(side =tk.LEFT)
+        self.autocal_numstep_ent.grid(row=1, column=4, sticky='w', padx=5, pady=5)    
+
+        self.calib_UP_btn = ttk.Button(
+            calibhdr_frame,
+            style="WarningGN.TButton",
+            text=" UP",
+            # command=lambda: asyncio.create_task(self.send_ble('C:'+f"{self.SFVal:.2f}"))
+            command = lambda: self.Force_UPorDown("UP"))                   
+        self.calib_UP_btn.grid(row=0, column=5, sticky='w', padx=5, pady=5)    
+
+        self.calib_DOWN_btn = ttk.Button(
+            calibhdr_frame,
+            style="WarningGN.TButton",
+            text=" DOWN",
+            # command=lambda: asyncio.create_task(self.send_ble('C:'+f"{self.SFVal:.2f}"))
+            command = lambda: self.Force_UPorDown("DOWN"))                   
+        self.calib_DOWN_btn.grid(row=1, column=5, sticky='w', padx=5, pady=5)
+
+        self.calib_STOP_btn = ttk.Button(
+            calibhdr_frame,
+            style="WarningGN.TButton",
+            text="STOP\nAUTO",
+            # command=lambda: asyncio.create_task(self.send_ble('C:'+f"{self.SFVal:.2f}"))
+            command = lambda: self.Force_UPorDown("STOP"))                   
+        self.calib_STOP_btn.grid(row=1, column=9, sticky='w', padx=5, pady=5)
         
         self.calib_snglpt_btn = ttk.Button(
             calibhdr_frame,
@@ -246,7 +273,7 @@ class AsyncScannerApp(tk.Tk):
             text=" SP \nCal ",
             # command=lambda: asyncio.create_task(self.send_ble('C:'+f"{self.SFVal:.2f}"))
             command = lambda: self.SndMacroCmd('C:'+f"{self.SFVal:.2f}"))                   
-        self.calib_snglpt_btn.pack(side=tk.RIGHT, padx=2)
+        self.calib_snglpt_btn.grid(row=0, column=7, sticky='w', padx=5, pady=5)
 
         self.calib_mpstart_btn = ttk.Button(
             calibhdr_frame,
@@ -254,32 +281,32 @@ class AsyncScannerApp(tk.Tk):
             text=" MP \nStart",
             # command=lambda: asyncio.create_task(self.send_ble('C:'+f"{self.SFVal:.2f}"))
             command = lambda: self.SndMacroCmd('CS:'+f"{self.SFVal:.2f}"))                   
-        self.calib_mpstart_btn.pack(side=tk.RIGHT, padx=2)
+        self.calib_mpstart_btn.grid(row=0, column=8, sticky='w', padx=5, pady=5)
 
         self.calib_multipt_btn = ttk.Button(
             calibhdr_frame,
             # style="Warning.TButton",
-            text=" MP \nCal ",
+            text=" MP \n Mid  ",
             # command=lambda: asyncio.create_task(self.send_ble('C:'+f"{self.SFVal:.2f}"))
             command = lambda: self.SndMacroCmd('CM:'+f"{self.SFVal:.2f}"))                   
-        self.calib_multipt_btn.pack(side=tk.RIGHT, padx=2)
+        self.calib_multipt_btn.grid(row=1, column=8, sticky='w', padx=5, pady=5)
         
         self.calib_mpend_btn = ttk.Button(
             calibhdr_frame,
 #             style="Warning.TButton",
-            text="MP Cal\nEND",
+            text=" MP \n END ",
             command=lambda: self.SndMacroCmd('CE:'+f"{self.SFVal:.2f}"),
         )
-        self.calib_mpend_btn.pack(side=tk.RIGHT, padx=2)         
+        self.calib_mpend_btn.grid(row=2, column=8, sticky='w', padx=5, pady=5)         
 
         self.calib_Auto_btn = ttk.Button(
             calibhdr_frame,
-            style="Warning.TButton",
+            style="WarningRD.TButton",
             # width=20,
             text="Auto\nCal ",
             # command = lambda: self.SndMacroCmd('C:'+f"{self.SFVal:.2f}"))   
-            command = lambda: asyncio.create_task(self.AutoSendLoop()))                
-        self.calib_Auto_btn.pack(side=tk.RIGHT, padx=5)      
+            command = lambda: self.start_auto_cal())                
+        self.calib_Auto_btn.grid(row=0, column=9, sticky='w', padx=5, pady=5)
         
         calibdata_frame = ttk.LabelFrame(calib_frame, labelanchor = 'n',text = 'calib data',style='Custom.TLabelframe',)        
         # calibdata_frame.pack(fill = tk.X, padx=2, pady=2)
@@ -339,7 +366,7 @@ class AsyncScannerApp(tk.Tk):
             "Batt %": "bp:?",
             'Batt V':'BV:?',
             "Tare": "TR:?",
-            "CalCk": "C:?",
+            "CalCk": "C?:?",
             "HWID": "HW:?",
             "SW Rev":"R:?",
             "TBD1":"12345",
@@ -362,6 +389,52 @@ class AsyncScannerApp(tk.Tk):
 
             btn.pack(side=tk.LEFT,expand=True)
             self.macro_buttons.append(btn)
+
+    def Force_UPorDown(self, direction):
+        """Forces the motor to move up or down based on the direction parameter."""
+        # logging.info(f"Force_UPorDown called with direction: {direction}")
+        # logging.info(f"Current UP button text: {self.calib_UP_btn.cget('text')}")
+        # logging.info(f"Current DOWN button text: {self.calib_DOWN_btn.cget('text')}")
+        # logging.info(f"Current STOP button text: {self.calib_STOP_btn.cget('text')}")
+        if direction=="UP":
+            if self.calib_UP_btn.cget("text").strip() == "UP":
+                logging.info("Forcing motor UP")
+                self.calib_DOWN_btn.configure(style="WarningGN.TButton", text="DOWN")
+                self.calib_UP_btn.configure(style="WarningRD.TButton", text="STOP")
+                self.control_motor(10.0)
+                return        
+            elif self.calib_UP_btn.cget("text").strip() == "STOP":
+                logging.info("Stopping motor from UP")
+                self.calib_UP_btn.configure(style="WarningGN.TButton", text="UP")
+                self.calib_DOWN_btn.configure(style="WarningGN.TButton", text="DOWN")
+                self.control_motor(0.0)
+                return
+
+        elif direction=="DOWN":
+            if self.calib_DOWN_btn.cget("text").strip() == "DOWN":
+                logging.info("Forcing motor DOWN")
+                self.calib_UP_btn.configure(style="WarningGN.TButton", text="UP")
+                self.calib_DOWN_btn.configure(style="WarningRD.TButton", text="STOP")
+                self.control_motor(-10.0)
+                return
+            elif self.calib_DOWN_btn.cget("text").strip() == "STOP":
+                logging.info("Stopping motor from DOWN")
+                self.calib_UP_btn.configure(style="WarningGN.TButton", text="UP")
+                self.calib_DOWN_btn.configure(style="WarningGN.TButton", text="DOWN")
+                self.control_motor(0.0)
+                return
+        elif direction=="STOP":
+            logging.info("Stopping motor from STOP")
+            if self.auto_task and not self.auto_task.done():
+                self.auto_task.cancel()
+                self.TGT_lbl.config(text="TGT:Aborted")
+                logging.info("AutoSendLoop aborted by STOP")
+            self.auto_task = None
+            self.calib_UP_btn.configure(style="WarningGN.TButton", text="UP")
+            self.calib_DOWN_btn.configure(style="WarningGN.TButton", text="DOWN")
+            self.calib_STOP_btn.configure(style="WarningGN.TButton", text="STOP")
+            self.control_motor(0.0)
+            return
             
     def SndMacroCmd(self, command_string):
         """Clears all entries from the calibration table."""
@@ -386,6 +459,13 @@ class AsyncScannerApp(tk.Tk):
         )
         self.send_btn.pack(side=tk.RIGHT, padx=5, pady=5)
 
+    def start_auto_cal(self):
+        """Start AutoSendLoop as a cancellable task; ignore if one is already running."""
+        if self.auto_task and not self.auto_task.done():
+            logging.info("AutoSendLoop already running; ignoring start")
+            return
+        self.auto_task = asyncio.create_task(self.AutoSendLoop())
+
     async def AutoSendLoop(self):
         for i in range(int(self.autocal_numstep_ent.get())):
             start = float(self.autocal_start_ent.get())
@@ -393,7 +473,7 @@ class AsyncScannerApp(tk.Tk):
             value = start + i * step
             # command_string = f"SET:{value}"
             # await self.send_ble(command_string)
-            logging.info(f"AutoSendLoop: Sending value {value}")
+            # logging.info(f"AutoSendLoop: Sending value {value}")
             self.TGT_lbl.config(text=f"TGT:{value}")
             
             # Wait until abs(delval) <= 1
@@ -401,8 +481,8 @@ class AsyncScannerApp(tk.Tk):
             start_time = asyncio.get_event_loop().time()
             while True:
                 try:
-                    delval = float(self.SF_lbl.cget("text").split(':')[1])-float(self.TGT_lbl.cget("text").split(':')[1])
-                    logging.info(f"AutoSendLoop: Current delta from SF to TGT {delval}")
+                    delval = -(float(self.SF_lbl.cget("text").split(':')[1])-float(self.TGT_lbl.cget("text").split(':')[1]))
+                    # logging.info(f"AutoSendLoop: Current delta from SF to TGT {delval:.2f}")
                     
                     # Control motor based on delval
                     self.control_motor(delval, max_duty=100.0)
@@ -410,30 +490,54 @@ class AsyncScannerApp(tk.Tk):
                 except (IndexError, ValueError):
                     delval = float('inf')
                 
-                if abs(delval) <= 5 and float(self.HF_lbl.cget("text").split(':')[1]) >= 1:
+                if abs(delval) <= 1 and float(self.SF_lbl.cget("text").split(':')[1]) >= 1:
                 # <= 5 for testing; hard to hit within one manually
-                    logging.info(f"AutoSendLoop: Delta {delval} is within tolerance (<=5)")
+                    logging.info(f"AutoSendLoop: Delta {delval:.2f} is within tolerance (<=1)")
                     # Stop motor when target is reached
                     self.control_motor(0)
+                    if i==0:
+                        self.SndMacroCmd('CS:'+f"{self.SFVal:.2f}")
+                        logging.info(f"\nAutoSendLoop: Sent CS command with SFVal {self.SFVal:.2f}\n")
+                        self.log_to_ui(f"AutoSendLoop: Sent CS command with SFVal {self.SFVal:.2f}")
+                        self.table.insert("",0, values=[self.SFVal])
+
+                    elif i == int(self.autocal_numstep_ent.get()) - 1:
+                        self.SndMacroCmd('CE:'+f"{self.SFVal:.2f}")
+                        logging.info(f"\nAutoSendLoop: Sent CE command with SFVal {self.SFVal:.2f}\n")
+                        self.log_to_ui(f"AutoSendLoop: Sent CE command with SFVal {self.SFVal:.2f}")
+                        self.table.insert("",i, values=[self.SFVal])
+                    else:
+                        self.SndMacroCmd('CM:'+f"{self.SFVal:.2f}")
+                        logging.info(f"\nAutoSendLoop: Sent CM command with SFVal {self.SFVal:.2f}\n")
+                        self.log_to_ui(f"AutoSendLoop: Sent CM command with SFVal {self.SFVal:.2f}")
+                        self.table.insert("",i, values=[self.SFVal])
+
                     break
                 
                 # Check timeout
                 elapsed = asyncio.get_event_loop().time() - start_time
                 if elapsed > timeout:
-                    logging.warning(f"AutoSendLoop: Timeout waiting for delta to settle (current: {delval})")
+                    logging.warning(f"AutoSendLoop: Timeout waiting for delta to settle (current: {delval:.2f})")
                     # Stop motor on timeout
                     self.control_motor(0)
                     break
                 
-                await asyncio.sleep(0.5)  # check delta every 500ms
+                # Run once per new serial sample (~200ms); 0.5s fallback keeps the timeout check alive if data stalls
+                self.serial_sample_evt.clear()
+                try:
+                    await asyncio.wait_for(self.serial_sample_evt.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
             
-            await asyncio.sleep(2)  # delay before next value
+            await asyncio.sleep(1)  # delay before next value
         self.TGT_lbl.config(text="TGT:Done")
         # Ensure motor is stopped at the end
         self.control_motor(0)
     
     def log_to_ui(self, message: str):
         """Thread-safe context logging text to UI panel."""
+        if not self.is_running:
+            return
         self.terminal.config(state='normal')
         self.terminal.insert(tk.END, message + "\n")
         self.terminal.see(tk.END)
@@ -777,13 +881,14 @@ class AsyncScannerApp(tk.Tk):
             # Minimal cleanup: only disconnect if we have an active connection
             # Don't try to remove or manipulate BlueZ state
             if self.ble_client:
+                old_client = self.ble_client
+                self.ble_client = None  # makes any late notification from it get ignored
                 try:
-                    if self.ble_client.is_connected:
-                        logging.debug("[BLE]: Disconnecting existing client")
-                        await self.ble_client.disconnect()
+                    # Always disconnect: releases the old client's D-Bus connection and
+                    # notify subscription even if it already looks disconnected.
+                    await asyncio.wait_for(old_client.disconnect(), timeout=5.0)
                 except Exception as e:
                     logging.debug(f"[BLE]: Error disconnecting old client: {e}")
-                self.ble_client = None
             
             # Short delay for BlueZ to clear the disconnect
             await asyncio.sleep(0.3)
@@ -822,7 +927,8 @@ class AsyncScannerApp(tk.Tk):
             # Now try to establish connection via Bleak
             # Create Bleak client
             logging.info(f"[BLE]: Creating BleakClient for {target_mac}")
-            self.ble_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
+            new_client = BleakClient(target_mac, disconnected_callback=self.on_nus_disconnect)
+            self.ble_client = new_client
             
             # Mark that we're in the connection handshake phase (5 second window)
             # During this time, we suppress disconnect logging as it's device firmware behavior
@@ -841,7 +947,11 @@ class AsyncScannerApp(tk.Tk):
             # Device firmware appears to close connections immediately if no activity
             try:
                 logging.info("[BLE]: Starting notifications immediately...")
-                await self.ble_client.start_notify(NUS_TX_UUID, self.on_ble_notification)
+                def _notify_cb(sender, data, _client=new_client):
+                    # Drop notifications from any stale client left over from an earlier connection
+                    if _client is self.ble_client:
+                        self.on_ble_notification(sender, data)
+                await new_client.start_notify(NUS_TX_UUID, _notify_cb)
                 logging.info("[BLE]: Notifications started successfully")
             except Exception as e:
                 logging.warning(f"[BLE]: Could not start notifications: {e}")
@@ -952,7 +1062,7 @@ class AsyncScannerApp(tk.Tk):
                 url=self.serial_port, baudrate=115200
             )
             self.log_to_ui(f"[Serial]: Connected safely to {self.serial_port}")
-            asyncio.create_task(self.read_serial_loop())
+            self.serial_read_task = asyncio.create_task(self.read_serial_loop())
             self.ser_stat_lbl.config(text="Serial:Connected")
         except Exception as e:
             self.log_to_ui(f"[Serial Error]: Connection failed: {e}")
@@ -986,6 +1096,7 @@ class AsyncScannerApp(tk.Tk):
                     self.delta_lbl.config(text='Delta:'+str(delval))
                     self.SFVal=float(ser_split[2])
                     self.SF_lbl.config(text='SF:'+ser_split[2])
+                    self.serial_sample_evt.set()  # wake AutoSendLoop for this new sample
                     # self.log_to_ui(f"[RX-Ser]: HF data: HF:{self.HFVal}:SF:{self.SFVal}")
             except asyncio.CancelledError:
                 logging.info("[RX-Ser]: CancelledError received, breaking loop.")
@@ -1015,6 +1126,8 @@ class AsyncScannerApp(tk.Tk):
   
     def on_ble_notification(self, characteristic, data: bytearray):
         """Callback processing inbound wireless frames."""
+        if not self.is_running:
+            return
         decoded_text = data.decode('utf-8', errors='ignore').strip()
         # self.log_to_ui(f"[RX BLE]: {decoded_text}")
         # logging.info(f"Received BLE data: {decoded_text}")
@@ -1046,9 +1159,6 @@ class AsyncScannerApp(tk.Tk):
                 self.calibtare_lbl.config(text='Tare\n'+SQzrlist[1])
             elif SQzrlist[0]=='CS' or SQzrlist[0]=='CM'or SQzrlist[0]=='CE':
                 self.calprocess(SQzrlist)
-            else:
-                self.log_to_ui(f"[RX-BLE]: {decoded_text}")
-                logging.info(f"[RX-BLE]:non-HF data: {decoded_text}")
         except UnicodeDecodeError:
             self.log_to_ui(f"[RX Hex]: {data.hex().upper()}")
 
@@ -1064,7 +1174,9 @@ class AsyncScannerApp(tk.Tk):
         if Cal_List[0]=='CS':   # Clear the table if the command is 'CS'
             for item in self.table.get_children():
                 self.table.delete(item)        
-        self.table.insert("",Cal_List1[0], values=Cal_List1)  #otherwise, insert at the specified index
+            self.table.insert("",0, values=Cal_List1)  # Clear table first, then insert at index zero
+        else:
+            self.table.insert("", Cal_List1[0], values=Cal_List1)  #otherwise, insert at the specified index
 
         cal_values = [
             float(self.table.set(item, "CalVal"))
@@ -1107,7 +1219,8 @@ class AsyncScannerApp(tk.Tk):
             # logging.info(f"[TX Manual Input]: {payload_string}")
             # await self.send_ble(bytes(payload_string, 'utf-8'), 0.1)
             await self.send_ble(payload_string)            
-            self.input_entry.delete(0, tk.END)
+            if self.is_running:
+                self.input_entry.delete(0, tk.END)
                 
     async def broadcast_data(self, data: bytes):
         """Sends identical payloads to both interfaces synchronously."""
@@ -1133,6 +1246,8 @@ class AsyncScannerApp(tk.Tk):
             btn.config(state=state)
             
     def on_nus_disconnect(self, client):
+        if not self.is_running:
+            return
         # During connection handshake (first 5 seconds), device may show rapid disconnects
         # as part of BlueZ connection protocol - this is expected and not a real error
         in_handshake = (self.ble_connection_handshake_start and 
@@ -1177,20 +1292,19 @@ class AsyncScannerApp(tk.Tk):
             return
         
         try:
-            # Connect to pigpio daemon
+            # Connect to pigpio daemon+-----------------------------
             self.pi = pigpio.pi()
-            
+            logging.info("Attempting to connect to pigpio daemon")
             if not self.pi.connected:
                 logging.warning("pigpio daemon not running; motor driver disabled")
                 self.pi = None
                 return
-            
-            # Setup GPIO pins as outputs
+            logging.info("Connected to pigpio daemon")
+            # Setup GPIO pins as outputs--++++++++++++++++++++++++++++++++++++++++++
             self.pi.set_mode(BTS7960_IN1, pigpio.OUTPUT)
             self.pi.set_mode(BTS7960_IN2, pigpio.OUTPUT)
             self.pi.set_mode(BTS7960_EN, pigpio.OUTPUT)
             
-            # Initialize all pins to low
             self.pi.write(BTS7960_IN1, 0)
             self.pi.write(BTS7960_IN2, 0)
             
@@ -1222,24 +1336,28 @@ class AsyncScannerApp(tk.Tk):
             # Map delval to motor speed
             # Adjust sensitivity factor as needed for your application
             sensitivity = 10.0  # delval units per 1% duty cycle
-            speed_percent = min(abs(delval) / sensitivity * 100, max_duty)
-            
+            # if abs(delval) <=1.0:
+            #     sensitivity = 40.0
+            # elif abs(delval) <= 5.0:
+            #     sensitivity = 20.0
+            speed_percent = min(abs(delval) / sensitivity * 100, max_duty)            
             # Convert percentage to pigpio duty cycle (0-1000000)
             pwm_duty = int(speed_percent * 10000)
+            # logging.info(f"Calculated PWM duty: {pwm_duty} ({speed_percent:.1f}%) for delval={delval:.2f}")
             
             if delval > 0:  # Forward
                 self.pi.write(BTS7960_IN1, 1)
                 self.pi.write(BTS7960_IN2, 0)
-                logging.debug(f"Motor forward at {speed_percent:.1f}% duty (delval={delval:.2f})")
+                logging.info(f"Motor forward at {speed_percent:.1f}% duty (delval={delval:.2f})")
             elif delval < 0:  # Reverse
                 self.pi.write(BTS7960_IN1, 0)
                 self.pi.write(BTS7960_IN2, 1)
-                logging.debug(f"Motor reverse at {speed_percent:.1f}% duty (delval={delval:.2f})")
+                # logging.info(f"Motor reverse at {speed_percent:.1f}% duty (delval={delval:.2f})")
             else:  # Stop
                 self.pi.write(BTS7960_IN1, 0)
                 self.pi.write(BTS7960_IN2, 0)
                 pwm_duty = 0
-                logging.debug("Motor stopped (delval=0)")
+                logging.info("Motor stopped (delval=0)")
             
             # Set hardware PWM duty cycle
             self.pi.hardware_PWM(BTS7960_EN, BTS7960_PWM_FREQ, pwm_duty)
@@ -1268,9 +1386,11 @@ class AsyncScannerApp(tk.Tk):
 
     def close_app(self):
         """Enforces clean execution teardowns."""
-        self.stop_motor()
         self.is_running = False
-        self.destroy()
+        if self.auto_task and not self.auto_task.done():
+            self.auto_task.cancel()
+        self.stop_motor()
+        self.withdraw()
 
     async def main_lifecycle(self):
         """Application orchestrator sequencing configurations."""
@@ -1283,11 +1403,34 @@ class AsyncScannerApp(tk.Tk):
             await self.gui_updater_loop()
             logging.info("GUI updater loop exited.")
         finally:
-            scan_task.cancel()
-            serial_task.cancel()
-            if self.ble_client and self.ble_client.is_connected:
-                await self.ble_client.disconnect()
-                logging.info("BLE client disconnected.")
+            self.is_running = False
+            self.stop_motor()
+            tasks = [scan_task, serial_task]
+            if self.serial_read_task:
+                tasks.append(self.serial_read_task)
+            if self.auto_task:
+                tasks.append(self.auto_task)
+            for task in tasks:
+                task.cancel()
+            try:
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception):
+                        logging.error("Shutdown task failed: %s", result)
+                if self.ser_writer:
+                    self.ser_writer.close()
+                    self.ser_writer = None
+                    self.ser_reader = None
+                if self.ble_client and self.ble_client.is_connected:
+                    try:
+                        await asyncio.wait_for(self.ble_client.disconnect(), timeout=5.0)
+                        logging.info("BLE client disconnected.")
+                    except TimeoutError:
+                        logging.warning("BLE disconnect timed out during shutdown.")
+                    except Exception:
+                        logging.exception("BLE disconnect failed during shutdown.")
+            finally:
+                self.destroy()
         logging.info("Main run context safely closed.")
      
       
