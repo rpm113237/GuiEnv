@@ -508,13 +508,13 @@ class AsyncScannerApp(tk.Tk):
                     logging.info(f"ASndLp: Delta {delval:.2f} is <=1,scale {scaleval:.2f}, tgt {tgtval:.2f}")
                     if i==0:
                         self.SndMacroCmd('CS:'+f"{self.SFVal:.2f}")
-                        logging.info(f"\nAutoSendLoop: Sent CS command with SFVal {self.SFVal:.2f}\n")
+                        logging.info(f"AutoSendLoop: Sent CS command with SFVal {self.SFVal:.2f}\n")
                         self.log_to_ui(f"AutoSendLoop: Sent CS command with SFVal {self.SFVal:.2f}")
                         # self.table.insert("",0, values=[self.SFVal])
 
                     elif i == int(self.autocal_numstep_ent.get()) - 1:
                         self.SndMacroCmd('CE:'+f"{self.SFVal:.2f}")
-                        logging.info(f"\nAutoSendLoop: Sent CE command with SFVal {self.SFVal:.2f}\n")
+                        logging.info(f"AutoSendLoop: Sent CE command with SFVal {self.SFVal:.2f}\n")
                         self.log_to_ui(f"AutoSendLoop: Sent CE command with SFVal {self.SFVal:.2f}")
                         # self.table.insert("",i, values=[self.SFVal])
                     else:
@@ -524,7 +524,9 @@ class AsyncScannerApp(tk.Tk):
                         # self.table.insert("",i, values=[self.SFVal])
 
                     # break
+                    logging.info(f'[AutoSndLp]interation i ={i}')
                     await asyncio.sleep(3.0)  # small delay to avoid starting during calib; calib takes time
+                    break
                 
                 # Check timeout
                 elapsed = asyncio.get_event_loop().time() - start_time
