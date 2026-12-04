@@ -240,7 +240,7 @@ class AsyncScannerApp(tk.Tk):
         self.autocal_numstep_lbl=tk.Label(calibhdr_frame, text="Num\nSteps", bg='pink',fg='blue', font=("Helvetica", 16, "bold"))
         self.autocal_numstep_lbl.grid(row=0, column=4, sticky='w', padx=5, pady=5)
         self.autocal_numstep_ent = tk.Entry(calibhdr_frame, width =5,font=("Helvetica", 16, "bold"))
-        self.autocal_numstep_ent.insert(0,'7')
+        self.autocal_numstep_ent.insert(0,'3')
         self.autocal_numstep_ent.grid(row=1, column=4, sticky='w', padx=5, pady=5)    
 
         self.calib_UP_btn = ttk.Button(
@@ -438,7 +438,7 @@ class AsyncScannerApp(tk.Tk):
             
     def SndMacroCmd(self, command_string):
         """Clears all entries from the calibration table."""
-        # logging.info(f"Sending macro command: {command_string}")        
+        logging.info(f"Sending macro command: {command_string}")        
         asyncio.create_task(self.send_ble(command_string))
         
         # --- 4. Manual Transmit Panel ---
@@ -473,7 +473,7 @@ class AsyncScannerApp(tk.Tk):
             value = start + i * step
             # command_string = f"SET:{value}"
             # await self.send_ble(command_string)
-            # logging.info(f"AutoSendLoop: Sending value {value}")
+            logging.info(f"AutoSendLoop: step = {i}, start = {start}, ,step = {step}, Sending value {value}")
             self.TGT_lbl.config(text=f"TGT:{value}")
             
             # Wait until abs(delval) <= 1
@@ -481,8 +481,10 @@ class AsyncScannerApp(tk.Tk):
             start_time = asyncio.get_event_loop().time()
             while True:
                 try:
-                    delval = -(float(self.SF_lbl.cget("text").split(':')[1])-float(self.TGT_lbl.cget("text").split(':')[1]))
-                    # logging.info(f"AutoSendLoop: Current delta from SF to TGT {delval:.2f}")
+                    scaleval = float(self.SF_lbl.cget("text").split(':')[1])
+                    tgtval = float(self.TGT_lbl.cget("text").split(':')[1])
+                    delval = -(scaleval-(tgtval))
+                    logging.info(f"AutoSendLoop: Current delta from SF to TGT {delval:.2f}")
                     
                     # Control motor based on delval
                     self.control_motor(delval, max_duty=100.0)
@@ -490,29 +492,39 @@ class AsyncScannerApp(tk.Tk):
                 except (IndexError, ValueError):
                     delval = float('inf')
                 
-                if abs(delval) <= 1 and float(self.SF_lbl.cget("text").split(':')[1]) >= 1:
-                # <= 5 for testing; hard to hit within one manually
-                    logging.info(f"AutoSendLoop: Delta {delval:.2f} is within tolerance (<=1)")
-                    # Stop motor when target is reached
+                if abs(delval) <= 1 and scaleval >= 1:
+                # <= 5 for testing; hard to hit within one manually; scale has to be >0 to avoid accepting an invalid reading
+                # Stop motor when target is reached
+                    logging.info(f"ASndLp: Delta {delval:.2f} is within tolerance (<=1), scale {scaleval:.2f}, tgt {tgtval:.2f}")
                     self.control_motor(0)
+                    logging.info("ASndLp: Waiting 10 seconds for scale to settle; scaleval: {:.2f}".format(scaleval))
+                    self.log_to_ui(f'AutoSendLoop: Waiting 10 seconds for scale to settle; scaleval: {scaleval:.2f}')
+                    await asyncio.sleep(3.0) 
+                    # let it settle before sending the calibration command  
+                    # test numbers again. 
+                    scaleval = float(self.SF_lbl.cget("text").split(':')[1])
+                    logging.info(f"ASndLp: Reading scale value after settling: {scaleval:.2f}")
+                    delval = -(scaleval - tgtval)
+                    logging.info(f"ASndLp: Delta {delval:.2f} is <=1,scale {scaleval:.2f}, tgt {tgtval:.2f}")
                     if i==0:
                         self.SndMacroCmd('CS:'+f"{self.SFVal:.2f}")
                         logging.info(f"\nAutoSendLoop: Sent CS command with SFVal {self.SFVal:.2f}\n")
                         self.log_to_ui(f"AutoSendLoop: Sent CS command with SFVal {self.SFVal:.2f}")
-                        self.table.insert("",0, values=[self.SFVal])
+                        # self.table.insert("",0, values=[self.SFVal])
 
                     elif i == int(self.autocal_numstep_ent.get()) - 1:
                         self.SndMacroCmd('CE:'+f"{self.SFVal:.2f}")
                         logging.info(f"\nAutoSendLoop: Sent CE command with SFVal {self.SFVal:.2f}\n")
                         self.log_to_ui(f"AutoSendLoop: Sent CE command with SFVal {self.SFVal:.2f}")
-                        self.table.insert("",i, values=[self.SFVal])
+                        # self.table.insert("",i, values=[self.SFVal])
                     else:
                         self.SndMacroCmd('CM:'+f"{self.SFVal:.2f}")
                         logging.info(f"\nAutoSendLoop: Sent CM command with SFVal {self.SFVal:.2f}\n")
                         self.log_to_ui(f"AutoSendLoop: Sent CM command with SFVal {self.SFVal:.2f}")
-                        self.table.insert("",i, values=[self.SFVal])
+                        # self.table.insert("",i, values=[self.SFVal])
 
-                    break
+                    # break
+                    await asyncio.sleep(3.0)  # small delay to avoid starting during calib; calib takes time
                 
                 # Check timeout
                 elapsed = asyncio.get_event_loop().time() - start_time
@@ -529,7 +541,7 @@ class AsyncScannerApp(tk.Tk):
                 except asyncio.TimeoutError:
                     pass
             
-            await asyncio.sleep(1)  # delay before next value
+            # await asyncio.sleep(1)  # delay before next value
         self.TGT_lbl.config(text="TGT:Done")
         # Ensure motor is stopped at the end
         self.control_motor(0)
@@ -1348,7 +1360,7 @@ class AsyncScannerApp(tk.Tk):
             if delval > 0:  # Forward
                 self.pi.write(BTS7960_IN1, 1)
                 self.pi.write(BTS7960_IN2, 0)
-                logging.info(f"Motor forward at {speed_percent:.1f}% duty (delval={delval:.2f})")
+                # logging.info(f"Motor forward at {speed_percent:.1f}% duty (delval={delval:.2f})")
             elif delval < 0:  # Reverse
                 self.pi.write(BTS7960_IN1, 0)
                 self.pi.write(BTS7960_IN2, 1)
