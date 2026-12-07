@@ -464,7 +464,7 @@ class AsyncScannerApp(tk.Tk):
         if self.auto_task and not self.auto_task.done():
             logging.info("AutoSendLoop already running; ignoring start")
             return
-        self.auto_task = asyncio.create_task(self.AutoSendLoop())
+        self.auto_task = asyncio.create_task(self.AutoSendLoop(5))
 
     async def AutoSendLoop(self):
         for i in range(int(self.autocal_numstep_ent.get())):
@@ -1201,7 +1201,7 @@ class AsyncScannerApp(tk.Tk):
             smallest = min(cal_values)
             largest = max(cal_values)
             logging.info(f"Min CalValue: {smallest}, MaxCalValue: {largest}")
-            self.caldelta_val.config(text=f"{largest - smallest}")
+            self.caldelta_val.config(text=f"{(largest - smallest):.2f}")    
 
 
     async def send_serial(self, data: bytes ):
