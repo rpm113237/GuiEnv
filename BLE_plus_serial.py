@@ -464,7 +464,7 @@ class AsyncScannerApp(tk.Tk):
         if self.auto_task and not self.auto_task.done():
             logging.info("AutoSendLoop already running; ignoring start")
             return
-        self.auto_task = asyncio.create_task(self.AutoSendLoop(5))
+        self.auto_task = asyncio.create_task(self.AutoSendLoop())
 
     async def AutoSendLoop(self):
         for i in range(int(self.autocal_numstep_ent.get())):
